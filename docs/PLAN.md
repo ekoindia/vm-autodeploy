@@ -64,8 +64,9 @@ Per project, as needed:
 
 - `deploy.sh` refuses to run if:
   - it's running as root
-  - the conf (or one of its parent dirs) isn't root-owned, or is group/world-writable
+  - the conf, or any of its parent dirs up to `/`, is a symlink, isn't root-owned, or is group/world-writable. The path is checked as written, without resolving it, and before the conf is sourced. All conf keys are unset first, so the caller's environment can't fill in a missing key.
   - the project name doesn't match `^[a-z0-9-]+$`
+- A conf may `source` other files (e.g. `/opt/vm-autodeploy/hooks/…`). The tool does not check them: **the operator** must keep every sourced file under the same rules as the conf (root-owned, not group/world-writable, no symlink anywhere in its path).
 - No `set -x` anywhere. Hook and build output passes through a filter that masks `password=…`, `token=…` and `://user:pass@`. The webhook URL is passed to curl via `-K` config on stdin, never in argv.
 
 ## 5. Layout
@@ -77,7 +78,7 @@ Per project, as needed:
 /etc/vm-autodeploy/<p>.conf
 /etc/vm-autodeploy/known_hosts                # pinned GitHub SSH host keys
 /etc/vm-autodeploy/keys/<p>
-/etc/systemd/system/vm-autodeploy@.service    # User=deploy-%i, Type=oneshot, TimeoutStartSec=20min, ExecStart=deploy.sh %i --tick
+/etc/systemd/system/vm-autodeploy@.service    # User=deploy-%i, Type=oneshot, TimeoutStartSec=60min, ExecStart=deploy.sh %i --tick
 /etc/systemd/system/vm-autodeploy@.timer      # OnCalendar=minutely, Persistent=false
 /etc/sudoers.d/vm-autodeploy-<p>
 
@@ -104,7 +105,7 @@ The timer fires every minute. `deploy.sh --tick` returns at once unless `POLL_IN
 | `REPO` | ✓ | | `git@github.com:<org>/<repo>.git` |
 | `BRANCH` | ✓ | | e.g. `dev` (staging) / `main` (production) |
 | `APP_ROOT` | ✓ | | e.g. `/srv/vm-autodeploy/myapi` |
-| `SERVICES` | ✓ | | space-separated `unit\|health_url\|expect`; expect = `2xx` (default) or `any`. Restarted in order |
+| `SERVICES` | ✓ | | space-separated `unit\|health_url\|expect`; expect = `2xx` (default; `unit\|url` and `unit\|url\|` both mean 2xx) or `any`. Restarted in order. Health URLs are http(s), and `user:pass@` is refused. They show up in curl argv and logs, so they must carry no credentials or tokens anywhere, query string included |
 | `NODE_BIN` | ✓ | | e.g. `/opt/node/v22.12.0/bin` |
 | `ENABLED` | | `yes` | `no` = `--tick` does nothing; manual commands still work |
 | `POLL_INTERVAL` | | `300` | seconds |
@@ -117,6 +118,12 @@ The timer fires every minute. `deploy.sh --tick` returns at once unless `POLL_IN
 | `STEP_TIMEOUT` | | `600` | seconds, per fetch/build/hook step |
 | `ALERT_WEBHOOK_FILE` | | | file holding a Slack / Google Chat / Mattermost incoming-webhook URL |
 
+Validation (refused with `conf error: <KEY> …`, exit 1):
+- Numbers (`POLL_INTERVAL`, `KEEP_RELEASES`, `HEALTH_TIMEOUT`, `STEP_TIMEOUT`) must be decimal integers from 1 to 999999. Leading zeros are refused, since bash would read them as octal.
+- `APP_ROOT` and `NODE_BIN` must be existing absolute dirs, and `BRANCH` must pass `git check-ref-format --branch`.
+- Path keys (`APP_SUBDIR`, `WATCH_PATHS`, `SHARED_PATHS_PRE`, `SHARED_PATHS`, `DB_DUMP_DIR`, `DB_DUMP_FILES`) are optional and whitespace-separated, so paths can't contain spaces. Each entry must be relative, with no `..` component and no leading `:` (git pathspec magic). `APP_SUBDIR` and `DB_DUMP_DIR` take a single path.
+- **Timeout budget:** `4×(STEP_TIMEOUT+10) + 2×units×(HEALTH_TIMEOUT+105) + 300` must be ≤ 3600s (the unit's `TimeoutStartSec`). That covers four timed steps (fetch, archive, build, hook) plus kill grace, and, per unit, a deploy and a rollback (health wait, last curl `-m`, restart `timeout -k 10 90`), plus 300s of untimed local work. A conf that would always be killed never starts. Defaults with 2 units come to 3400.
+
 Optional functions:
 - `build()`: default `npm ci && npm run build --if-present`, in `$APP_SUBDIR` or the root.
 - `post_switch()`: e.g. the DB-dump import.
@@ -127,7 +134,7 @@ Hooks get `$RELEASE_DIR $OLD_SHA $NEW_SHA $OLD_ID $NEW_ID $STATE_DIR $APP_ROOT`.
 
 Files in `state/`:
 - **Identity:** `deployed` (live release id), `last_good` (id), `rejected` (sha).
-- **Control:** `HOLD` (reason text), `last_poll`, `alerted_hold_at`.
+- **Control:** `HOLD` (reason text), `last_poll`, `alerted_hold_at`, `lock_owner` (`pid=… since=…`, informational).
 - **Per-unit tracking:** `unit.<unit>` (the release id that unit was last restarted onto).
 - **DB:** `db_imported` (sha, or absent = unknown; only used by the DB hook).
 - **Write-ahead journal:** `journal` holds `phase=… old=<id> new=<id> unit=… ts=…`.
@@ -164,7 +171,13 @@ Modes:
 | `--db-baseline <sha>` | record `db_imported` without importing, after a manual restore |
 | `--status` | print state |
 
-**Every mode takes the same `flock -w 5 state/.lock`.** Busy → exit 0 (tick) or exit 75 (manual).
+**Every mode except `--status` takes the same `flock -E 75 -w 5 state/.lock`.** Busy → exit 0 (tick) or exit 75 (manual). Any other lock failure is an error (exit 1), never "busy". The holder writes `state/lock_owner` (`pid=… since=<epoch>`). A busy run reports it, warns when it's older than an hour, and treats a malformed or future value as "owner unknown" (the file is parsed strictly, never evaluated). Child processes inherit the lock fd on purpose: if `deploy.sh` dies, a surviving build or hook keeps the lock until its `timeout` kills it.
+
+`--status` is read-only: it takes no lock and creates nothing ("not initialized" before the first run). Its fields can be mid-deploy inconsistent.
+
+`state/` is kept at 750 and `releases/` at 755. `repo.git` is created bare on first run, under the lock.
+
+Exit codes: 0 ok, skipped, or busy tick; 1 refusal or failure; 64 usage error or bad project name; 75 busy (manual modes).
 
 Flow for `--tick` / `--deploy`:
 1. Sanity checks (§4). Lock. Reconcile (§7).
@@ -331,6 +344,10 @@ Cases:
 13. prune keeps newest N + `deployed` + `last_good` + `unit.*` ids
 14. refuses to run as root; refuses a group-writable conf; rejects a bad project name
 15. secrets masked in the log output of a failing hook
+
+Coverage limits of the unprivileged suite:
+- It can't create a root-owned conf, so "root-owned conf accepted" is exercised only through root-owned ancestors (`/`, `/home`) and the staging-VM run.
+- It must run as a non-root user, from a checkout whose ancestors pass the same trust rule. It refuses otherwise and names the offending path.
 
 Integration (on a staging VM, before the first real project): a throwaway project with real systemd units, a real nginx upstream and two instances. Covers deploy, rollback, and killing the deploy unit mid-run.
 

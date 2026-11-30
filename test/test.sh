@@ -3,6 +3,7 @@
 # Usage: bash test/test.sh [case...]   (case = test function name without the t_ prefix)
 # Exit: 0 all passed; 1 any failure or unknown case; 77 prerequisites missing (nothing ran).
 set -Eeuo pipefail
+umask 022
 
 TEST_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 TEST_FILE="$TEST_DIR/$(basename "${BASH_SOURCE[0]}")"
@@ -75,9 +76,25 @@ setup_case() {
 	done
 	mkdir -p "$STUB_STATE" "$APP_ROOT/shared" "$ETC" "$CASE_DIR/node/bin"
 	chmod 755 "$ETC"
+	[[ "$TEST_UID" != 0 ]] || fail "run the suite as a non-root user"
+	assert_trusted_chain "$ETC"
 	: >"$STUB_LOG"
 	git init -q -b main "$ORIGIN"
 	origin_commit README.md "fixture" >/dev/null
+}
+
+# Fail unless <path> and every ancestor is a non-symlink owned by root or the test user, without g/o write.
+# Same rule deploy.sh applies to its conf; a fixture failing it would make every valid-conf test fail.
+assert_trusted_chain() {
+	local path=$1 owner mode
+	while :; do
+		[[ ! -L "$path" ]] || fail "fixture path has a symlink component: $path"
+		read -r owner mode < <(stat -c '%u %a' -- "$path")
+		[[ "$owner" == 0 || "$owner" == "$TEST_UID" ]] || fail "fixture ancestor $path owned by uid $owner"
+		(((8#$mode & 8#022) == 0)) || fail "fixture ancestor $path is group/world-writable ($mode)"
+		[[ "$path" == / ]] && break
+		path=$(dirname "$path")
+	done
 }
 
 # Commit <file> with <content> to origin's current branch; print the new sha.
@@ -96,8 +113,10 @@ origin_rewrite() {
 }
 
 # Write $ETC/test.conf (mode 640): a working base conf plus any extra lines given as arguments.
+# Sourcing it creates $CASE_DIR/sourced, so refusal tests can prove the conf never ran.
 write_conf() {
 	{
+		printf ': >%q\n' "$CASE_DIR/sourced"
 		printf 'REPO=%q\n' "$ORIGIN"
 		echo 'BRANCH=main'
 		printf 'APP_ROOT=%q\n' "$APP_ROOT"
@@ -300,6 +319,312 @@ t_self_stub_misc() {
 	assert_rc 0
 }
 
+# ---------- phase b helpers ----------
+
+# Run the patched deploy.sh with the given args (project first).
+run_deploy() { run "$BASH" "$CASE_DIR/deploy.sh" "$@"; }
+
+# Assert the conf was never sourced (deploy.sh refused before `source`).
+assert_not_sourced() { assert_no_file "$CASE_DIR/sourced"; }
+
+# Assert a tick is refused as a conf error matching <regex> when the base conf gets the extra <line>s.
+assert_conf_refused() {
+	local regex=$1
+	shift
+	write_conf "$@"
+	run_deploy test --tick
+	[[ "$RC" == 1 ]] || fail "conf [$*]: expected rc 1, got $RC: $(<"$OUT")"
+	grep -qE -- "conf error.*$regex" "$OUT" || fail "conf [$*]: no /conf error.*$regex/ in: $(<"$OUT")"
+}
+
+# Assert a tick raises no conf error when the base conf gets the extra <line>s.
+assert_conf_ok() {
+	write_conf "$@"
+	run_deploy test --tick
+	if grep -q 'conf error' "$OUT"; then fail "conf [$*] refused: $(<"$OUT")"; fi
+	[[ "$RC" != 64 ]] || fail "conf [$*]: usage error: $(<"$OUT")"
+}
+
+# Hold state/.lock from a background subshell until release_lock (no child process keeps the fd).
+hold_lock() {
+	mkdir -p "$APP_ROOT/state"
+	mkfifo "$CASE_DIR/release"
+	(
+		exec 8>"$APP_ROOT/state/.lock"
+		flock 8
+		: >"$CASE_DIR/locked"
+		read -r _ <"$CASE_DIR/release"
+	) &
+	LOCK_HOLDER=$!
+	until [[ -e "$CASE_DIR/locked" ]]; do sleep 0.1; done
+}
+
+# Release the lock taken by hold_lock.
+release_lock() {
+	echo >"$CASE_DIR/release"
+	wait "$LOCK_HOLDER"
+}
+
+# ---------- phase b: conf loading, sanity checks, lock ----------
+
+t_usage() {
+	write_conf
+	make_deploy
+	run_deploy
+	assert_rc 64
+	assert_grep "$OUT" 'usage'
+	local args
+	for args in "test --bogus" "test --db-baseline" "test --tick extra" "test --resume extra" "test --rollback a b"; do
+		# shellcheck disable=SC2086 # word splitting intended
+		run_deploy $args
+		[[ "$RC" == 64 ]] || fail "args [$args]: expected 64, got $RC"
+	done
+	assert_not_sourced
+}
+
+t_root_refused() {
+	write_conf
+	make_deploy
+	echo 0 >"$STUB_STATE/uid"
+	run_deploy test --tick
+	assert_rc 1
+	assert_grep "$OUT" 'root'
+	assert_not_sourced
+	assert_no_file "$APP_ROOT/state"
+}
+
+t_bad_project_name() {
+	write_conf
+	make_deploy
+	local name
+	for name in Bad a_b ../x '' 'a b' 'test;id'; do
+		run_deploy "$name" --tick
+		[[ "$RC" == 64 ]] || fail "name [$name]: expected 64, got $RC"
+	done
+	assert_not_sourced
+}
+
+t_conf_missing() {
+	make_deploy
+	run_deploy test --tick
+	assert_rc 1
+	assert_grep "$OUT" 'conf'
+}
+
+t_conf_group_writable() {
+	write_conf
+	make_deploy
+	local mode
+	for mode in 660 646; do
+		chmod "$mode" "$ETC/test.conf"
+		run_deploy test --tick
+		assert_rc 1
+		assert_grep "$OUT" 'writable'
+	done
+	assert_not_sourced
+}
+
+t_conf_ancestor_writable() {
+	write_conf
+	make_deploy
+	chmod 775 "$ETC"
+	run_deploy test --tick
+	assert_rc 1
+	assert_grep "$OUT" "writable.*$ETC|$ETC.*writable"
+	chmod 755 "$ETC"
+	chmod 770 "$CASE_DIR"
+	run_deploy test --tick
+	assert_rc 1
+	assert_grep "$OUT" 'writable'
+	chmod 700 "$CASE_DIR"
+	assert_not_sourced
+}
+
+t_conf_wrong_owner() {
+	write_conf
+	make_deploy
+	[[ "$(stat -c %u "$ETC/test.conf")" != 0 ]] || fail "fixture conf must not be root-owned for this test"
+	sed -i 's/^TRUSTED_UID=.*/TRUSTED_UID=4000000/' "$CASE_DIR/deploy.sh"
+	run_deploy test --tick
+	assert_rc 1
+	assert_grep "$OUT" 'owner'
+	assert_not_sourced
+}
+
+t_conf_symlink() {
+	write_conf
+	make_deploy
+	mv "$ETC/test.conf" "$ETC/real.conf"
+	ln -s "$ETC/real.conf" "$ETC/test.conf"
+	run_deploy test --tick
+	assert_rc 1
+	assert_grep "$OUT" 'symlink'
+	assert_not_sourced
+}
+
+t_conf_ancestor_symlink() {
+	mv "$ETC" "$CASE_DIR/etc-real"
+	ln -s etc-real "$ETC"
+	write_conf
+	make_deploy
+	run_deploy test --tick
+	assert_rc 1
+	assert_grep "$OUT" 'symlink'
+	assert_not_sourced
+}
+
+t_conf_required_keys() {
+	make_deploy
+	local key
+	for key in REPO BRANCH APP_ROOT SERVICES NODE_BIN; do
+		write_conf
+		sed -i "/^$key=/d" "$ETC/test.conf"
+		run_deploy test --tick
+		[[ "$RC" == 1 ]] || fail "without $key: expected rc 1, got $RC"
+		assert_grep "$OUT" "conf error.*$key"
+	done
+	write_conf
+	sed -i '/^REPO=/d' "$ETC/test.conf"
+	run env REPO="$ORIGIN" "$BASH" "$CASE_DIR/deploy.sh" test --tick
+	assert_rc 1
+	assert_grep "$OUT" 'conf error.*REPO'
+}
+
+t_conf_bad_values() {
+	make_deploy
+	assert_conf_refused ENABLED 'ENABLED=maybe'
+	assert_conf_refused POLL_INTERVAL 'POLL_INTERVAL=abc'
+	assert_conf_refused POLL_INTERVAL 'POLL_INTERVAL=010'
+	assert_conf_refused KEEP_RELEASES 'KEEP_RELEASES=0'
+	assert_conf_refused HEALTH_TIMEOUT 'HEALTH_TIMEOUT=9999999'
+	assert_conf_refused STEP_TIMEOUT 'STEP_TIMEOUT=-5'
+	assert_conf_refused BRANCH "BRANCH='a..b'"
+	assert_conf_refused APP_ROOT 'APP_ROOT=relative/dir'
+	assert_conf_refused APP_ROOT 'APP_ROOT=/nonexistent-vmad-test'
+	assert_conf_refused NODE_BIN "NODE_BIN=$CASE_DIR/missing"
+	assert_conf_refused SERVICES 'SERVICES=""'
+	assert_conf_refused SERVICES 'SERVICES="app.service"'
+	assert_conf_refused SERVICES 'SERVICES="app.service|http://stub/app.service|3xx"'
+	assert_conf_refused SERVICES 'SERVICES="a;b.service|http://stub/x|2xx"'
+	assert_conf_refused SERVICES 'SERVICES="app.service|ftp://stub/x|2xx"'
+	assert_conf_refused SERVICES 'SERVICES="app.service|http://u:p@stub/x|2xx"'
+	assert_conf_refused SERVICES 'SERVICES="app.service|http://stub/x|2xx|extra"'
+	assert_conf_ok 'SERVICES="app.service|http://stub/app.service"'
+	assert_conf_ok 'SERVICES="app.service|http://stub/app.service|"'
+	assert_conf_ok 'SERVICES="app.service|http://stub/app.service|any"'
+	assert_conf_ok 'ENABLED=no'
+}
+
+t_conf_bad_paths() {
+	make_deploy
+	assert_conf_refused SHARED_PATHS 'SHARED_PATHS="/etc/x"'
+	assert_conf_refused SHARED_PATHS 'SHARED_PATHS="logs a/../b"'
+	assert_conf_refused SHARED_PATHS_PRE 'SHARED_PATHS_PRE=".."'
+	assert_conf_refused APP_SUBDIR 'APP_SUBDIR=..'
+	assert_conf_refused APP_SUBDIR 'APP_SUBDIR="a b"'
+	assert_conf_refused WATCH_PATHS "WATCH_PATHS=':(top)x'"
+	assert_conf_refused DB_DUMP_DIR 'DB_DUMP_DIR="db x"'
+	assert_conf_refused DB_DUMP_FILES 'DB_DUMP_FILES="../x.sql"'
+	assert_conf_ok 'SHARED_PATHS="dist/logs dist/config/local.js"' 'SHARED_PATHS_PRE=".env"' \
+		'APP_SUBDIR=packages/backend' 'WATCH_PATHS="packages/backend package.json"' 'DB_DUMP_DIR=db/dumps'
+}
+
+t_conf_over_budget() {
+	make_deploy
+	local one='SERVICES="app.service|http://stub/app.service"'
+	# one unit: 4*(700+10) + 2*(125+105) + 300 = 3600
+	assert_conf_ok "$one" STEP_TIMEOUT=700 HEALTH_TIMEOUT=125
+	assert_conf_refused budget "$one" STEP_TIMEOUT=700 HEALTH_TIMEOUT=126
+	assert_conf_refused budget STEP_TIMEOUT=3600
+}
+
+t_status_readonly() {
+	write_conf
+	make_deploy
+	run_deploy test --status
+	assert_rc 0
+	assert_grep "$OUT" 'not initialized'
+	assert_no_file "$APP_ROOT/state"
+	assert_no_file "$APP_ROOT/releases"
+	assert_no_file "$APP_ROOT/repo.git"
+}
+
+t_init() {
+	write_conf
+	make_deploy
+	run_deploy test --tick
+	assert_no_grep "$OUT" 'conf error'
+	assert_eq "$(git -C "$APP_ROOT/repo.git" rev-parse --is-bare-repository)" true
+	assert_eq "$(stat -c %a "$APP_ROOT/state")" 750
+	assert_eq "$(stat -c %a "$APP_ROOT/releases")" 755
+	assert_grep "$APP_ROOT/state/lock_owner" '^pid=[0-9]+ since=[0-9]+$'
+	chmod 777 "$APP_ROOT/state"
+	run_deploy test --tick
+	assert_eq "$(stat -c %a "$APP_ROOT/state")" 750
+	assert_eq "$(git -C "$APP_ROOT/repo.git" rev-parse --is-bare-repository)" true
+}
+
+t_lock_busy() {
+	write_conf
+	make_deploy
+	hold_lock
+	run_deploy test --tick
+	assert_rc 0
+	assert_grep "$OUT" 'busy'
+	run_deploy test --deploy
+	assert_rc 75
+	release_lock
+}
+
+t_lock_error() {
+	write_conf
+	make_deploy
+	mkdir -p "$APP_ROOT/state/.lock"
+	run_deploy test --tick
+	assert_rc 1
+	assert_no_grep "$OUT" 'busy'
+}
+
+t_lock_owner_reporting() {
+	write_conf
+	make_deploy
+	hold_lock
+	echo 'pid=12345 since=1000' >"$APP_ROOT/state/lock_owner"
+	run_deploy test --tick
+	assert_rc 0
+	assert_grep "$OUT" 'stale.*12345'
+	# shellcheck disable=SC2016 # literal $(...) proves lock_owner is never evaluated
+	printf 'pid=$(touch %s) since=1\n' "$CASE_DIR/pwned" >"$APP_ROOT/state/lock_owner"
+	run_deploy test --tick
+	assert_rc 0
+	assert_grep "$OUT" 'owner unknown'
+	assert_no_file "$CASE_DIR/pwned"
+	echo 'pid=1 since=99999999999' >"$APP_ROOT/state/lock_owner"
+	run_deploy test --tick
+	assert_rc 0
+	assert_grep "$OUT" 'owner unknown'
+	release_lock
+}
+
+t_write_state_atomic() {
+	write_conf
+	make_deploy
+	local owner="$APP_ROOT/state/lock_owner" before
+	run_deploy test --tick
+	before=$(<"$owner")
+	run env FAIL_AT=tmp:lock_owner "$BASH" "$CASE_DIR/deploy.sh" test --tick
+	assert_rc 1
+	assert_eq "$(<"$owner")" "$before" "pre-rename failure must keep the old value"
+	assert_file "$owner.tmp"
+	run_deploy test --tick
+	[[ "$(<"$owner")" != "$before" ]] || fail "normal run did not replace lock_owner"
+	assert_no_file "$owner.tmp"
+	before=$(<"$owner")
+	run env FAIL_AT=write:lock_owner "$BASH" "$CASE_DIR/deploy.sh" test --tick
+	assert_rc 1
+	[[ "$(<"$owner")" != "$before" ]] || fail "post-rename failure: new value should be in place"
+}
+
 # ---------- runner ----------
 
 # Run one case in a fresh bash process (so set -e applies) inside a fresh temp dir; report and count.
@@ -348,6 +673,7 @@ main() {
 		}
 	done
 	mkdir -p "$TMP_BASE"
+	chmod go-w "$TMP_BASE"
 	trap on_interrupt INT TERM
 	for name in "${names[@]}"; do run_case "$name"; done
 	printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
