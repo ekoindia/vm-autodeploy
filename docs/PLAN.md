@@ -1,0 +1,342 @@
+# vm-autodeploy: build spec
+
+Git-poll auto-deploy for Node.js projects on shared Linux VMs. No Docker. Free. One script serves every project; each project gets its own config.
+
+Status: **spec, not built yet**.
+
+## 1. Why
+
+Small teams often deploy to their VMs with a hand-run script that clones the repo, stops the app, installs dependencies and starts it again. That approach has typical problems:
+- every deploy re-clones everything, and the credentials often sit inside the script
+- every instance gets stopped at once, so each deploy means downtime
+- there's no error handling, so a failed clone or install still ships
+- there's no rollback, and runtime files such as logs get wiped
+- it runs as root
+
+Goals:
+- deploy automatically when a branch moves (e.g. `dev` → staging, `main` → production)
+- many projects per VM, to keep costs down
+- no Docker, to save RAM and disk
+- simple to run and maintain; nothing beyond stock OS tools
+
+## 2. Decisions
+
+| Topic | Decision |
+|---|---|
+| Trigger | **git poll**. Default interval 5 min, set per project (`POLL_INTERVAL`). A webhook can come later |
+| Scope | one tool for staging and production; the branch and settings come from each project's conf |
+| Privilege | **never root**. Each project has its own deploy user. Root is used only for a sudoers whitelist of `systemctl restart <unit>` |
+| Runtime | every app unit runs as a non-root service user |
+| Targets | Ubuntu 24.04+ (or similar): bash 5, git ≥2.40, systemd ≥250, GNU coreutils/util-linux |
+| DB changes | not the tool's job. An optional `post_switch` hook can import SQL dumps when they change; intended for staging, off by default |
+| Not chosen | Docker; a GitHub Actions self-hosted runner (heavy agent, push-based); a webhook receiver (needs a public endpoint and a secret); off-the-shelf tools like Komodo or Coolify (they want to own Docker or the reverse proxy) |
+
+## 3. Runtime prerequisites (all stock on Ubuntu 24.04)
+
+Always needed: bash, git, ssh client, curl, flock, timeout, logger, tar, sudo, systemd.
+
+Per project, as needed:
+- Node from `/opt/node/<ver>`: official tarball, checksum pinned in this repo
+- npm (ships with Node)
+- `mysql` / `mysqldump` client: only for the optional DB-dump hook
+- a reverse proxy (e.g. nginx); not managed by this tool
+
+## 4. Least privilege
+
+- **Deploy user per project:** `deploy-<project>`, a system user with `nologin`. It runs fetch, build (including npm lifecycle scripts), switch, state and alerts. Because there's one user per project, a compromised build in one project can't read another project's deploy key, secrets or state.
+- **Root does one thing:** `/etc/sudoers.d/vm-autodeploy-<project>`, which the operator installs via `visudo`:
+  ```
+  deploy-myapi ALL=(root) NOPASSWD: /usr/bin/systemctl restart myapi@1.service, /usr/bin/systemctl restart myapi@2.service
+  ```
+  The arguments are exact; there are no wildcards.
+- **Service users** (`svc-<project>`) run the app. They're separate from the deploy user, so the app can't change its own code or the deploy state. App ports must be above 1024. Restarting a non-root unit therefore doesn't hand root to deployer-controlled code.
+- **Ownership:**
+
+  | Path | Owner / mode | Why |
+  |---|---|---|
+  | `/opt/vm-autodeploy/` (scripts) and parent dirs | root, 755 | deploy users can't modify the tool |
+  | `/etc/vm-autodeploy/<p>.conf` | `root:deploy-<p>` 640; parent dir root 755 | readable, not writable: a deploy user can't change what deploys or restarts |
+  | `/etc/vm-autodeploy/keys/<p>` | `deploy-<p>` 600 | GitHub read-only deploy key, one per repo |
+  | `<APP_ROOT>/{repo.git,releases,state}` | `deploy-<p>`, 755 (state 750) | releases are world-readable, so `svc-<p>` can read code |
+  | `<APP_ROOT>/shared/<path>` | per path, set by the operator: runtime-writable paths (logs, sqlite) `svc-<p>`; config files `root:svc-<p>` 640 | the app writes only what it must |
+  | `LIVE_LINK` (e.g. `/srv/apps/myapi`) | root-owned static symlink → `<APP_ROOT>/current` | units never change |
+  | `<APP_ROOT>/current` | `deploy-<p>` symlink, swapped atomically | |
+
+- `deploy.sh` refuses to run if:
+  - it's running as root
+  - the conf (or one of its parent dirs) isn't root-owned, or is group/world-writable
+  - the project name doesn't match `^[a-z0-9-]+$`
+- No `set -x` anywhere. Hook and build output passes through a filter that masks `password=…`, `token=…` and `://user:pass@`. The webhook URL is passed to curl via `-K` config on stdin, never in argv.
+
+## 5. Layout
+
+```
+/opt/vm-autodeploy/deploy.sh
+/opt/vm-autodeploy/hooks/                     # optional hook helpers (e.g. mysql-dump-import.sh)
+/opt/vm-autodeploy/node-versions.sha256       # pinned checksums of Node tarballs
+/etc/vm-autodeploy/<p>.conf
+/etc/vm-autodeploy/known_hosts                # pinned GitHub SSH host keys
+/etc/vm-autodeploy/keys/<p>
+/etc/systemd/system/vm-autodeploy@.service    # User=deploy-%i, Type=oneshot, TimeoutStartSec=20min, ExecStart=deploy.sh %i --tick
+/etc/systemd/system/vm-autodeploy@.timer      # OnCalendar=minutely, Persistent=false
+/etc/sudoers.d/vm-autodeploy-<p>
+
+<APP_ROOT>/repo.git                             # bare repo; refs/deployed/<id> keeps retained commits reachable after force-push
+<APP_ROOT>/releases/<id>/                       # id = <sha12>-<UTC yyyymmddTHHMMSS>-<4 random hex>
+<APP_ROOT>/releases/<id>/.release               # sha=… id=… built_at=…  (identity of the tree)
+<APP_ROOT>/current -> <APP_ROOT>/releases/<id>  # absolute target
+<APP_ROOT>/shared/
+<APP_ROOT>/state/
+```
+
+**Why template units instead of one shared tick script:** each project gets its own systemd unit instance. That gives:
+- isolation (one hung project never blocks another)
+- a hard timeout with process-group kill (`TimeoutStartSec` + `KillMode=control-group`), so npm, ssh, mysql and hooks die together
+- per-project journald logs (`journalctl -u vm-autodeploy@<p>`)
+- no overlapping runs: systemd never starts an instance that's still active
+
+The timer fires every minute. `deploy.sh --tick` returns at once unless `POLL_INTERVAL` has elapsed since the **end** of the last poll (`state/last_poll`, written when the run finishes). Enabling a project = `systemctl enable --now vm-autodeploy@<p>.timer` (root, once).
+
+## 6. Config (`/etc/vm-autodeploy/<p>.conf`, bash, sourced)
+
+| Key | Required | Default | Meaning |
+|---|---|---|---|
+| `REPO` | ✓ | | `git@github.com:<org>/<repo>.git` |
+| `BRANCH` | ✓ | | e.g. `dev` (staging) / `main` (production) |
+| `APP_ROOT` | ✓ | | e.g. `/srv/vm-autodeploy/myapi` |
+| `SERVICES` | ✓ | | space-separated `unit\|health_url\|expect`; expect = `2xx` (default) or `any`. Restarted in order |
+| `NODE_BIN` | ✓ | | e.g. `/opt/node/v22.12.0/bin` |
+| `ENABLED` | | `yes` | `no` = `--tick` does nothing; manual commands still work |
+| `POLL_INTERVAL` | | `300` | seconds |
+| `APP_SUBDIR` | | | monorepo package dir, used as the cwd for the default build |
+| `WATCH_PATHS` | | | if set, only changes under these paths trigger a deploy |
+| `SHARED_PATHS_PRE` | | | paths linked from `shared/` **before** the build |
+| `SHARED_PATHS` | | | paths linked from `shared/` **after** the build (survives `rimraf dist`) |
+| `KEEP_RELEASES` | | `3` | |
+| `HEALTH_TIMEOUT` | | `60` | seconds per unit |
+| `STEP_TIMEOUT` | | `600` | seconds, per fetch/build/hook step |
+| `ALERT_WEBHOOK_FILE` | | | file holding a Slack / Google Chat / Mattermost incoming-webhook URL |
+
+Optional functions:
+- `build()`: default `npm ci && npm run build --if-present`, in `$APP_SUBDIR` or the root.
+- `post_switch()`: e.g. the DB-dump import.
+
+Hooks get `$RELEASE_DIR $OLD_SHA $NEW_SHA $OLD_ID $NEW_ID $STATE_DIR $APP_ROOT`.
+
+## 7. State and crash safety
+
+Files in `state/`:
+- **Identity:** `deployed` (live release id), `last_good` (id), `rejected` (sha).
+- **Control:** `HOLD` (reason text), `last_poll`, `alerted_hold_at`.
+- **Per-unit tracking:** `unit.<unit>` (the release id that unit was last restarted onto).
+- **DB:** `db_imported` (sha, or absent = unknown; only used by the DB hook).
+- **Write-ahead journal:** `journal` holds `phase=… old=<id> new=<id> unit=… ts=…`.
+
+Rules:
+- Every state write is `printf > tmp && sync tmp && mv tmp final && sync dir`.
+- The journal is written **before** every side effect and set to `done` last.
+- Phases, in order: `building → switching → importing → imported → restarting:<unit> → committing → done`, plus `rolling-back`.
+
+**Reconcile** (start of every run, after taking the lock):
+
+| Interrupted phase | Action |
+|---|---|
+| `building` | delete `releases/.staging-*`, journal `done` (live never changed) |
+| `switching`, `restarting:*` | roll back: point `current` at `old`, restart **all** units, health-check, `rejected=new`; if that fails → HOLD |
+| `importing` (outcome unknown) | **HOLD**, never re-import automatically |
+| `imported` (DB done, restarts not started) | roll back the code only, then HOLD (old code vs new DB needs a human) |
+| `committing` | redo the commit writes (idempotent) and finish |
+| `rolling-back` | redo the rollback; if that fails → HOLD |
+| no `old` (first deploy) and any failure | HOLD + CRIT |
+
+## 8. `deploy.sh <p> [mode]`
+
+Modes:
+
+| Mode | What it does |
+|---|---|
+| `--tick` | timer-driven |
+| `--deploy` | deploy now if the tip changed |
+| `--force` | rebuild and deploy the tip even if it's unchanged or rejected; always a **new** id |
+| `--rollback [id]` | default target: previous release |
+| `--hold [reason]` / `--resume` | pause / un-pause deploys |
+| `--import-db` | run the DB hook once |
+| `--db-baseline <sha>` | record `db_imported` without importing, after a manual restore |
+| `--status` | print state |
+
+**Every mode takes the same `flock -w 5 state/.lock`.** Busy → exit 0 (tick) or exit 75 (manual).
+
+Flow for `--tick` / `--deploy`:
+1. Sanity checks (§4). Lock. Reconcile (§7).
+2. `HOLD` present → re-alert at most hourly, exit 0. Tick only: interval not elapsed or `ENABLED=no` → exit 0.
+3. **Fetch** (`timeout $STEP_TIMEOUT`):
+   - `GIT_SSH_COMMAND="ssh -i <key> -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/vm-autodeploy/known_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes"`
+   - `git fetch --no-tags origin +refs/heads/$BRANCH:refs/heads/$BRANCH`
+   - A missing branch or a fetch error → WARN (throttled), exit 1.
+4. **Decide.**
+   - Set `NEW` = tip and `CUR` = sha in `releases/$(deployed)/.release`.
+   - Skip when `NEW == CUR`, or `NEW == rejected` (unless `--force`).
+   - With `WATCH_PATHS`: `git diff --quiet CUR NEW -- $WATCH_PATHS`. Exit 0 → skip (the baseline stays `CUR`, so a later change still diffs against what's deployed). 1 → deploy. Anything else → treat as changed.
+   - **Include every build input** in `WATCH_PATHS`: root `package.json`, lockfile, workspace deps.
+5. **Build** (journal `building`) in `releases/.staging-<id>`:
+   - `git archive NEW | tar -x`; check `PIPESTATUS`.
+   - Refuse (CRIT) if `.gitmodules` exists or `.gitattributes` uses `filter=lfs`; archive can't carry them.
+   - Link `SHARED_PATHS_PRE`. Run `build()` with `PATH=$NODE_BIN:$PATH`, `timeout $STEP_TIMEOUT`, output masked.
+   - Link `SHARED_PATHS`. Write `.release`. `mv` to `releases/<id>`.
+   - On failure: remove staging, WARN, exit 1. Live is untouched, and the SHA is **not** rejected (transient errors retry next poll).
+6. **Switch** (journal `switching`): `ln -s <abs path> current.tmp && mv -T current.tmp current`.
+7. **Hook** (journal `importing`): run `post_switch()` if defined. Success → journal `imported`. Failure → HOLD, roll back code.
+8. **Rolling restart:** for each unit in order:
+   1. journal `restarting:<unit>`
+   2. `sudo systemctl restart <unit>`
+   3. poll its health URL every 2s until `HEALTH_TIMEOUT` (`2xx`, or any HTTP status for `any`)
+   4. write `unit.<unit>=<id>`
+
+   Node resolves the main module's realpath at startup. A unit not yet restarted therefore keeps loading from **its own** release dir, so old and new code don't mix.
+9. **Failure in step 8:** journal `rolling-back`, switch back to `old`, restart all units, health-check, set `rejected=NEW`, WARN. If that fails too → HOLD + CRIT.
+10. **Commit** (journal `committing`):
+    - `deployed=<id>`, `last_good=<id>`, `git update-ref refs/deployed/<id> NEW`; clear `rejected`
+    - **prune**
+    - journal `done`, INFO alert
+
+**Prune** keeps:
+- the `KEEP_RELEASES` newest
+- `deployed` and `last_good`
+- every id named in any `unit.*` file, since a process may still lazy-load from it
+
+Everything else is removed, together with its `refs/deployed/*`. No `/proc` guessing.
+
+**`--rollback [id]`:**
+- Check that the target dir and its `.release` exist.
+- Set `HOLD` ("manual rollback to <id>") **first**, so the next tick doesn't redeploy the bad tip.
+- Switch, restart and health-check as in step 8, then write `deployed=<id>`.
+- Warn if `db_imported` is newer than the target's sha (DB isn't rolled back).
+- `--resume` clears HOLD once a fix has landed.
+
+**Alerts:** POST `{"text":"[LEVEL] <host> <p>: <msg>"}` with `curl -m5 -K-` (URL on stdin). Failures are non-fatal. With no webhook, alerts go to journald only. Levels: INFO = deployed, WARN = build/fetch failure or rollback, CRIT = HOLD.
+
+**Downtime, honestly:**
+- A restart kills in-flight requests on that instance. nginx retries only idempotent requests on the other upstream, so a POST can fail.
+- Set the nginx upstream to `max_fails=1 fail_timeout=10s`.
+- Single-instance services get a few seconds of blip per deploy.
+- Zero-downtime draining is out of scope.
+
+## 9. Optional hook: MySQL dump import (`hooks/mysql-dump-import.sh`)
+
+For staging databases rebuilt from SQL dumps kept in the repo. Off unless a conf sources the helper and calls `mysql_dump_import` from `post_switch()`. Not recommended for production.
+
+Conf variables:
+
+| Variable | Meaning |
+|---|---|
+| `DB_DUMP_DIR` | repo-relative dir with the dumps; changes here trigger an import |
+| `DB_DUMP_FILES` | files to import, in order |
+| `DB_BACKUP_SCHEMAS` | schemas to back up first |
+| `DB_CNF` | `--defaults-extra-file` path (`root:deploy-<p>` 640) |
+| `DB_SED` | optional `sed` expression applied to each dump before import, e.g. collation rewrites for an older MySQL |
+
+Behavior:
+- **Baseline:**
+  - `db_imported` absent → skip + WARN ("baseline unknown: restore the DB, then `--db-baseline <sha>`, or run `--import-db`")
+  - otherwise `git diff --quiet db_imported NEW -- $DB_DUMP_DIR`: exit 0 → skip, 1 → import, error → HOLD
+- **Backup first:**
+  - `mysqldump --single-transaction --routines $DB_BACKUP_SCHEMAS` into `shared/db-backups/<ts>.sql.gz` (600, keep 3)
+  - check that free space is at least twice the last backup's size, else HOLD
+  - `--single-transaction` is only consistent for InnoDB; MyISAM tables get a warning in the docs
+- **Import:** each file, applying `DB_SED` to a temp copy if set. Write `db_imported=NEW` **after** all imports succeed.
+- The import runs while old instances still serve traffic. That's acceptable for staging, and part of why prod shouldn't use this hook.
+
+## 10. Example confs (ship in `examples/`, no secrets)
+
+```bash
+# examples/api-two-instances.conf: plain Node API, two instances behind a load balancer, staging DB hook
+REPO=git@github.com:<org>/my-api.git
+BRANCH=dev
+APP_ROOT=/srv/vm-autodeploy/my-api
+NODE_BIN=/opt/node/v22.12.0/bin
+SHARED_PATHS="logs"                                  # app writes these at runtime; shared dirs owned by svc-my-api
+SERVICES="my-api@1.service|http://127.0.0.1:3001/healthz|2xx my-api@2.service|http://127.0.0.1:3002/healthz|2xx"
+source /opt/vm-autodeploy/hooks/mysql-dump-import.sh
+DB_DUMP_DIR=db/dumps
+DB_DUMP_FILES="db/dumps/schema.sql db/dumps/seed.sql"
+DB_BACKUP_SCHEMAS="my_api"
+DB_CNF=/etc/vm-autodeploy/my-api.my.cnf
+post_switch(){ mysql_dump_import; }
+
+# examples/single-build.conf: one instance, transpiled into dist/, config file kept outside git
+REPO=git@github.com:<org>/my-service.git
+BRANCH=main
+APP_ROOT=/srv/vm-autodeploy/my-service
+NODE_BIN=/opt/node/v20.18.1/bin
+SHARED_PATHS="dist/logs dist/config/local.js"        # linked after the build replaced dist/
+SERVICES="my-service.service|http://127.0.0.1:3100/healthz|2xx"
+
+# examples/monorepo-package.conf: one package of an npm-workspaces monorepo
+REPO=git@github.com:<org>/my-platform.git
+BRANCH=main
+APP_ROOT=/srv/vm-autodeploy/my-backend
+NODE_BIN=/opt/node/v24.11.1/bin
+APP_SUBDIR=packages/backend
+WATCH_PATHS="packages/backend packages/shared package.json package-lock.json"
+SHARED_PATHS_PRE="packages/backend/.env"
+build(){ npm ci -w @my-org/backend --include-workspace-root && npm run build -w @my-org/backend; }
+SERVICES="my-backend.service|http://127.0.0.1:3200/readyz|2xx"
+```
+
+Unit examples (`systemd/examples/`), all with `User=svc-<p>`, `Restart=on-failure` and `WorkingDirectory=<LIVE_LINK>[/subdir]`:
+- `my-api@.service`: template; instance `%i` gets its port and env from `EnvironmentFile=/etc/my-api/%i.env`.
+- `my-service.service`: single instance, `WorkingDirectory=…/dist`.
+- `my-backend.service`: monorepo package, `WorkingDirectory=…/packages/backend`.
+
+## 11. Files to build
+
+```
+deploy.sh                 # the tool (target < 500 lines)
+install.sh                # root, idempotent. Install the tool + units, add a project:
+                          #   install.sh tool              → /opt/vm-autodeploy (incl. hooks/), units, known_hosts
+                          #   install.sh node <ver>        → /opt/node/<ver>, sha256 checked against node-versions.sha256
+                          #   install.sh project <p> --app-root <dir>
+                          #                                → users deploy-<p>/svc-<p>, dirs + perms, deploy key (prints pubkey),
+                          #                                  conf from example if absent, prints the sudoers line for visudo
+hooks/mysql-dump-import.sh
+node-versions.sha256
+known_hosts               # GitHub's published SSH host keys, incl. [ssh.github.com]:443 (REPO=ssh://git@ssh.github.com:443/… fallback)
+systemd/vm-autodeploy@.service
+systemd/vm-autodeploy@.timer
+systemd/examples/{my-api@.service,my-service.service,my-backend.service}
+examples/{api-two-instances,single-build,monorepo-package}.conf
+test/test.sh              # assert-based, stubs on PATH, temp git repo; no framework
+test/stubs/{sudo,systemctl,curl,mysql,mysqldump}
+README.md                 # operate: status, logs, deploy now, rollback, HOLD/resume, DB restore, add project
+LICENSE                   # MIT
+```
+
+## 12. Tests (`test/test.sh`, must pass before any VM install)
+
+Local temp dir and a fake `origin` git repo. The stubs log their calls and can be told to fail. Health comes from a stub `curl` whose status code is set per case.
+
+Cases:
+1. first deploy OK; first deploy health-fail → HOLD + CRIT
+2. no-op tick; tick inside `POLL_INTERVAL` → no fetch; `ENABLED=no` → nothing
+3. `WATCH_PATHS`: unrelated commit skipped, then a related commit deploys (diff against `deployed`)
+4. build failure → live unchanged, not rejected, retried next tick
+5. health failure on unit 2 → rollback of both, `rejected` set, not retried; a new commit deploys
+6. rollback health failure → HOLD
+7. `--force` on the live sha → new id, old dir untouched
+8. force-push to the branch → deploys the new tip; old `refs/deployed/*` still resolve
+9. concurrent runs → the second exits on the lock
+10. `kill -9` in each journal phase → the next run reconciles per the §7 table
+11. DB hook: unknown baseline → skip + WARN; dump unchanged → skip; dump changed → backup + import + `db_imported`; import fails → HOLD; kill during `importing` → HOLD
+12. `--rollback` → HOLD set, `deployed` updated; `--resume` clears it
+13. prune keeps newest N + `deployed` + `last_good` + `unit.*` ids
+14. refuses to run as root; refuses a group-writable conf; rejects a bad project name
+15. secrets masked in the log output of a failing hook
+
+Integration (on a staging VM, before the first real project): a throwaway project with real systemd units, a real nginx upstream and two instances. Covers deploy, rollback, and killing the deploy unit mid-run.
+
+## 13. Non-goals / later
+
+- Webhook trigger (instant deploys). Gating on CI status (use branch protection on the deploy branch instead).
+- Zero-downtime connection draining.
+- DB migrations beyond the optional dump-import hook.
+- A UI. `state/` is plain files, and journald is the log.

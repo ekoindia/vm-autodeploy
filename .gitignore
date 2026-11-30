@@ -1,0 +1,14 @@
+.DS_Store
+*.swp
+*.log
+/tmp/
+/test/tmp/
+
+# Real configs and secrets never belong in this public repo
+*.local.conf
+*.my.cnf
+.env
+.env.*
+/keys/
+*.pem
+id_*
