@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Stub sudo: log the call, drop -n, run the rest as the current user.
+# shellcheck source=SCRIPTDIR/_lib.sh
+source "$(dirname "$0")/_lib.sh"
+log_call "$@"
+[[ "${1:-}" == -n ]] && shift
+exec "$@"

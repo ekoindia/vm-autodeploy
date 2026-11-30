@@ -305,8 +305,8 @@ systemd/vm-autodeploy@.service
 systemd/vm-autodeploy@.timer
 systemd/examples/{my-api@.service,my-service.service,my-backend.service}
 examples/{api-two-instances,single-build,monorepo-package}.conf
-test/test.sh              # assert-based, stubs on PATH, temp git repo; no framework
-test/stubs/{sudo,systemctl,curl,mysql,mysqldump}
+test/test.sh              # assert-based, stubs on PATH, temp git repo; no framework. Exit 0 pass, 1 fail, 77 prereqs missing
+test/stubs/{sudo,systemctl,curl,mysql,mysqldump,npm,logger,id}  # + _lib.sh (call log, per-call .seq outcomes)
 README.md                 # operate: status, logs, deploy now, rollback, HOLD/resume, DB restore, add project
 LICENSE                   # MIT
 ```

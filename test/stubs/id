@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Stub id: `id -u` prints $STUB_STATE/uid when set (fake root); otherwise runs the real id found after this dir on PATH.
+# shellcheck source=SCRIPTDIR/_lib.sh
+source "$(dirname "$0")/_lib.sh"
+log_call "$@"
+if [[ "${1:-}" == -u && -s "$STUB_STATE/uid" ]]; then
+	cat "$STUB_STATE/uid"
+	exit 0
+fi
+self_dir=$(cd "$(dirname "$0")" && pwd -P)
+IFS=: read -ra path_dirs <<<"$PATH"
+for dir in "${path_dirs[@]}"; do
+	[[ "$(cd "$dir" 2>/dev/null && pwd -P)" == "$self_dir" ]] && continue
+	[[ -x "$dir/id" ]] && exec "$dir/id" "$@"
+done
+echo "id stub: real id not found" >&2
+exit 127

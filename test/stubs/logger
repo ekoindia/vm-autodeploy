@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Stub logger: log argv and append the message line to journal.log (stands in for journald).
+# shellcheck source=SCRIPTDIR/_lib.sh
+source "$(dirname "$0")/_lib.sh"
+log_call "$@"
+printf '%s\n' "$*" >>"$STUB_STATE/journal.log"

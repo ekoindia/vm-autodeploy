@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Stub curl. Alert mode (-K -): stores the URL from the stdin config and the body; exit code from curl_alert.seq.
+# Health mode (URL http://stub/<unit>): HTTP code from curl.seq, else curl_force, else <running release>/health.<unit>,
+# else 200; printed when -w is given; code 000 exits 7 like a refused connection.
+# shellcheck source=SCRIPTDIR/_lib.sh
+source "$(dirname "$0")/_lib.sh"
+log_call "$@"
+url='' data='' config='' write_out=''
+while (($#)); do
+	case "$1" in
+	-K) config=$2 && shift ;;
+	--data-binary | -d) data=$2 && shift ;;
+	-w) write_out=$2 && shift ;;
+	-o | -m | -H) shift ;;
+	http://* | https://*) url=$1 ;;
+	esac
+	shift
+done
+if [[ "$config" == - ]]; then
+	sed -n 's/^url = "\(.*\)"$/\1/p' >"$STUB_STATE/alert_url"
+	printf '%s\n' "$data" >>"$STUB_STATE/alerts"
+	if rc=$(next_seq curl_alert); then exit "$rc"; fi
+	exit 0
+fi
+unit=${url##*/}
+if code=$(next_seq curl); then
+	:
+elif [[ -s "$STUB_STATE/curl_force" ]]; then
+	code=$(<"$STUB_STATE/curl_force")
+else
+	running=$(cat "$STUB_STATE/running.$unit" 2>/dev/null || true)
+	code=200
+	if [[ -n "$running" && -s "$running/health.$unit" ]]; then code=$(<"$running/health.$unit"); fi
+fi
+if [[ -n "$write_out" ]]; then printf '%s' "$code"; fi
+if [[ "$code" == 000 ]]; then exit 7; fi
+exit 0

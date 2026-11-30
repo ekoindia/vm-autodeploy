@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Stub mysql: log argv, append stdin to mysql.in; exit code from mysql.seq, else 0.
+# shellcheck source=SCRIPTDIR/_lib.sh
+source "$(dirname "$0")/_lib.sh"
+log_call "$@"
+cat >>"$STUB_STATE/mysql.in"
+if rc=$(next_seq mysql); then exit "$rc"; fi
+exit 0

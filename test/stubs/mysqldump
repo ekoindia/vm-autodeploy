@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Stub mysqldump: log argv; nonzero code from mysqldump.seq exits without output, else prints a tiny dump.
+# shellcheck source=SCRIPTDIR/_lib.sh
+source "$(dirname "$0")/_lib.sh"
+log_call "$@"
+if rc=$(next_seq mysqldump) && ((rc != 0)); then exit "$rc"; fi
+printf -- '-- stub dump\nCREATE TABLE t (id int);\n'
