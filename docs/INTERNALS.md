@@ -2,8 +2,7 @@
 
 How `deploy.sh` works, for maintainers. The spec and rationale live in [PLAN.md](PLAN.md); this file describes the code as built. Operators should read the README instead.
 
-**Build status:** phases a–e are done: harness, sanity checks and lock, fetch and decide, build, then switch, restart, rollback, commit and prune. Still to come:
-- f: recovery of interrupted switch, restart, rollback and commit operations;
+**Build status:** phases a–f are done: harness, sanity checks and lock, fetch and decide, build, switch, restart, rollback, commit and prune, and recovery of interrupted deploys. Still to come:
 - g: operator modes (`--hold`, `--resume`, `--rollback`, `--status`, …) and webhook alerts;
 - h: the MySQL dump hook;
 - i: `install.sh` and the systemd units.
@@ -17,7 +16,7 @@ One bash file, about 1,000 lines once complete. It runs with `set -Eeuo pipefail
 | arguments and conf | `parse_args`, `check_trusted_path`, `load_conf`, `validate_conf`, `parse_services` |
 | state and lock | `write_state`, `read_lines`, `read_state`, `release_sha`, `journal`, `clear_state`, `hold_deploy`, `alert`, `alert_throttled`, `take_lock` |
 | fetch and decide | `check_hold`, `tick_gate`, `fetch`, `load_current`, `decide` |
-| reconcile | `reconcile`, `recover_building`, `recover_held` |
+| reconcile | `reconcile`, `recover_building`, `recover_deploy`, `recover_held` |
 | build | `inside`, `mask`, `run_step`, `check_commit`, `link_shared`, `build_release` |
 | switch, restart, rollback, commit, prune | `pin_unit`, `pin_all`, `switch_to`, `health_ok`, `restart_unit`, `deploy_failed`, `rollback_deploy`, `prune`, `commit_release`, `deploy_release` |
 | main | `main` |
@@ -52,7 +51,7 @@ There's no environment variable that changes them. `fault <id>` calls `test_hook
    - Contention: a tick exits 0, a manual run exits 75; any other lock error exits 1.
    - `state/lock_owner` records the holder.
 7. `git init --bare repo.git` on the first run.
-8. **`reconcile`:** removes leftover raw step logs (`state/step.*`, `state/mask.*`), then acts on the journal (§5).
+8. **`reconcile`:** removes leftover raw step logs (`state/step.*`, `state/mask.*`), then acts on the journal (§5). It runs before the HOLD check and the tick gate, so a disabled or interval-gated tick still recovers. A recovery that rolls back or holds exits 1 here.
 9. **`check_hold`:** if `state/HOLD` exists, log it and exit 0.
 10. **`tick_gate`** (tick only): `ENABLED=no`, or less than `POLL_INTERVAL` since `last_poll` → exit 0 quietly.
 11. **`fetch`:**
@@ -109,17 +108,26 @@ op=deploy|rollback phase=<p> old=<id|-> new=<id|-> unit=<unit|-> hook=no|yes ts=
 
 ## 5. Recovery (`reconcile`)
 
-| Record | What happens now | Phase f will add |
-|---|---|---|
-| none / `done` | nothing | |
-| `building` | validate `old` against `deployed` and `new` as a real id; remove `releases/.staging-<new>` and the unpublished `releases/<new>` (never the deployed one); journal `done` | |
-| `held` | recreate `HOLD` from the reason if missing | |
-| `switching`, `restarting:*` with `hook=no` | blocks: "recovery not implemented yet", exit 1 | roll back to `old` (first deploy → held) |
-| `importing`, `imported`, `restarting:*` with `hook=yes` | blocks | held, link untouched |
-| `rolling-back` | blocks | redo the rollback |
-| `committing` | blocks | validate, then replay the commit and prune |
+| Record | What happens |
+|---|---|
+| none / `done` | nothing |
+| `building` | validate `old` against `deployed` and `new` as a real id; remove `releases/.staging-<new>` and the unpublished `releases/<new>` (never the deployed one); journal `done`; the run continues |
+| `held` | recreate `HOLD` from the reason if missing; the run then stops at `check_hold` |
+| `switching`, `restarting:<u>` with `hook=no` | `rollback_deploy` to `old`: journal `rolling-back`, `pin_all`, switch, restart and health-check every unit, `rejected=NEW`, `done`, WARN, exit 1. First deploy (`old=-`) → held |
+| `rolling-back` | `rollback_deploy` again (idempotent; `rejected` rewritten with the same sha) |
+| `importing`, `imported`, or any phase with `hook=yes` | `hold_deploy`: held, link untouched, exit 1 |
+| `committing` | `commit_release` again (ref, `deployed`, `last_good`, `previous`, clear `rejected`, prune, `done`, INFO); the run continues |
+| `op=rollback` | blocks: "recovery not implemented yet", exit 1 (manual `--rollback` arrives in phase g) |
 
-Every in-progress phase is idempotent to replay; the order of writes in §2 is chosen for that.
+`recover_deploy` validates before it touches anything; a failure is "corrupt state", exit 1:
+- `new` names a valid release (`release_sha`) and differs from `old`;
+- `deployed` equals `old` (absent when `old=-`); on `committing` it may already equal `new`;
+- on `committing` only: `current` points at `releases/<new>`, and `old`, when set, is a valid release (replay writes `previous=old` and prune protects it);
+- an unknown phase name.
+
+Recovery never needs its own switch code: every rollback goes through `rollback_deploy`, so it pins every configured and stale unit before switching and holds on overflow, exactly like an automatic rollback. A rollback during recovery rejects the interrupted commit (PLAN §7 explains why); push a new commit or `--force` to retry it.
+
+Every in-progress phase is idempotent to replay, and a recovery can itself be interrupted at any point: its own journal writes (`rolling-back`, `held`, `committing`) leave a record the next run handles the same way. The order of writes in §2 is chosen for that.
 
 ## 6. Units, restarts and the `unit.*` intent files
 
@@ -146,6 +154,7 @@ That's why prune can trust these files: a release some process might use is alwa
 | restart or health fails, `hook=yes` | held, link untouched |
 | restart or health fails, otherwise | automatic rollback; success → `rejected=NEW`, WARN; failure → held |
 | any state write, link swap, sync, ref or prune failure | abort (exit 1), journal left at the in-progress phase for recovery |
+| run killed mid-deploy (kill -9, reboot, systemd timeout) | next run recovers from the journal (§5) |
 
 Alerts go to stderr and `logger -t vm-autodeploy`, which lands in journald. Fetch and build alerts are throttled hourly per key. Webhook delivery comes in phase g.
 
@@ -182,6 +191,7 @@ If a protecting file is invalid, prune is skipped. For each victim it removes th
   - `systemctl` records which release a unit runs (`running.<u>`). Its `F` mode means the restart took effect but the command still reported failure;
   - `curl` derives its health result from the running release's `health.<unit>` file, `curl_force`, or `curl.seq`. `T` means timeout.
 - **Fault injection:** `DIE_AT=<point>` kills the patched copy with SIGKILL at a fault point; `FAIL_AT=<point>` makes it fail there.
+- **Recovery tests** (`t_recover_*`) kill at each fault point, check the next run converges, then require a further run to change nothing (`assert_noop_rerun` compares a snapshot of state, link, releases, refs and restarts). Double crashes arm a second `DIE_AT` in the recovery run. Group kills start deploy.sh under `setsid` and kill the whole process group (plus the hook's own group), like the unit's control-group kill.
 
 Point names used so far:
 - `tmp:<state file>`, `write:<state file>`, `clear:<state file>`

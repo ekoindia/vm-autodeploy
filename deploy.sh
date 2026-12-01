@@ -395,18 +395,49 @@ decide() {
 
 # Start of every locking run: drop leftover raw step logs, then recover an interrupted operation (PLAN §7).
 reconcile() {
-	local rc=0 op phase old new
+	local rc=0 op phase old new hook
 	rm -f -- "$STATE_DIR"/step.* "$STATE_DIR"/mask.* || die 1 "cannot remove leftover step logs"
 	read_state journal "$JOURNAL_RE" 1024 || rc=$?
 	((rc != 1)) || return 0
 	((rc == 0)) || die 1 "corrupt state: journal is invalid"
-	read -r op phase old new _ <<<"$STATE_VALUE"
-	op=${op#op=} phase=${phase#phase=} old=${old#old=} new=${new#new=}
+	read -r op phase old new _ hook _ <<<"$STATE_VALUE"
+	op=${op#op=} phase=${phase#phase=} old=${old#old=} new=${new#new=} hook=${hook#hook=}
 	case "$op/$phase" in
 	*/done) ;;
-	deploy/building) recover_building "$old" "$new" ;;
 	*/held) recover_held ;;
-	*) die 1 "interrupted $op/$phase: recovery not implemented yet" ;;
+	deploy/building) recover_building "$old" "$new" ;;
+	deploy/*) recover_deploy "$phase" "$old" "$new" "$hook" ;;
+	*) die 1 "interrupted $op/$phase: recovery not implemented yet" ;; # op=rollback: phase g
+	esac
+}
+
+# Journal switching..committing (op=deploy): validate the record before any side effect, then roll back to old,
+# hold (first deploy, or post_switch may have run) or replay the commit (PLAN §7). Rollback and hold exit 1.
+recover_deploy() {
+	local phase=$1 old=$2 new=$3
+	JOURNAL_OP=deploy JOURNAL_HOOK=$4 OLD_ID=${old#-} NEW_ID=$new
+	if [[ "$new" == "$old" ]] || ! release_sha "$new"; then
+		die 1 "corrupt state: journal $phase names no valid new release"
+	fi
+	NEW_SHA=$RELEASE_SHA
+	load_current
+	[[ "$DEPLOYED_ID" == "$OLD_ID" || ("$phase" == committing && "$DEPLOYED_ID" == "$new") ]] ||
+		die 1 "corrupt state: journal old=$old does not match deployed"
+	log "recovering interrupted $phase of $new"
+	case "$phase" in
+	committing)
+		[[ "$(readlink -- "$APP_ROOT/current")" == "$RELEASES_DIR/$new" ]] ||
+			die 1 "corrupt state: journal committing but current is not $new"
+		[[ -z "$OLD_ID" ]] || release_sha "$OLD_ID" || die 1 "corrupt state: journal committing names no valid old release"
+		commit_release
+		;;
+	importing | imported) hold_deploy "$phase" "deploy of $new interrupted at $phase; DB state unknown, link left on it" ;;
+	switching | restarting:* | rolling-back)
+		[[ -n "$OLD_ID" ]] || hold_deploy "$phase" "first deploy of $new interrupted at $phase"
+		[[ "$JOURNAL_HOOK" == no ]] || hold_deploy "$phase" "deploy of $new interrupted after post_switch; link left on it"
+		rollback_deploy "interrupted at $phase"
+		;;
+	*) die 1 "corrupt state: unknown journal phase $phase" ;;
 	esac
 }
 

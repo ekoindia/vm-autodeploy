@@ -170,20 +170,22 @@ Rules:
 - The journal is written **before** every side effect and set to `done` (or `held`) last. Any failed write, rename, link swap or sync aborts the run with the last in-progress record left in place. In that case nothing is marked done or rejected, and nothing is pruned.
 - Phases, in order: `building → switching → importing → imported → restarting:<unit> → committing → done`, plus `rolling-back` and the terminal `held`.
 
-**Reconcile** (start of every locking run, after taking the lock; first, before HOLD and the tick gate). Rows marked *(f)* land in phase f; until then such a record makes every locking run exit 1 ("recovery not implemented yet") without fetching or building.
+**Reconcile** (start of every locking run, after taking the lock; first, before HOLD and the tick gate, so `ENABLED=no` and interval-gated ticks still recover). The record is validated before any side effect: a release id that isn't a valid release, `new` equal to `old`, or `old` not matching `deployed` (on `committing`, `deployed` may also already be `new`) → "corrupt state", exit 1, nothing touched. A recovery that rolls back or holds exits 1 without fetching; a replayed commit or cleaned-up build lets the requested mode continue.
 
 | Interrupted record | Action |
 |---|---|
 | `building` | delete `releases/.staging-<new>`, and also `releases/<new>` unless it is the deployed id (a crash after the rename leaves an unpublished release). Journal `done` (live never changed). Any failed removal leaves the journal at `building` for the next run |
-| `switching` (always `hook=no`) *(f)* | roll back to `old`. This is idempotent whether or not the swap landed. First deploy → held |
-| `importing` (hook outcome unknown) *(f)* | **held**, link untouched; never re-import automatically |
-| `imported` (`hook=yes`) *(f)* | **held**, link untouched (old code against a changed DB needs a human) |
-| `restarting:<u>`, `hook=no` *(f)* | roll back to `old`; first deploy → held |
-| `restarting:<u>`, `hook=yes` *(f)* | **held**, link untouched |
-| `rolling-back` (`op=deploy`, automatic) *(f)* | redo the rollback; failure → held. `rejected` may already be written; it's rewritten with the same value |
-| `committing` (any hook) *(f)* | validate the record (release id, `.release`, `current` → it), then replay the commit writes and prune, then done |
+| `switching` (always `hook=no`) | roll back to `old` (the automatic rollback of §8 step 9, so `rejected=NEW`). This is idempotent whether or not the swap landed. First deploy → held |
+| `importing` (hook outcome unknown) | **held**, link untouched; never re-import automatically |
+| `imported` (`hook=yes`) | **held**, link untouched (old code against a changed DB needs a human) |
+| `restarting:<u>`, `hook=no` | roll back to `old` (`rejected=NEW`); first deploy → held |
+| `restarting:<u>`, `hook=yes` | **held**, link untouched |
+| `rolling-back` (`op=deploy`, automatic) | redo the rollback; failure → held. `rejected` may already be written; it's rewritten with the same value |
+| `committing` (any hook) | validate the record (new release and its `.release`, `current` → it, `old` a valid release when set), then replay the commit writes and prune, then done |
 | `held` | recreate `HOLD` from the record's reason if it's missing; nothing else (idempotent) |
-| `op=rollback` (manual, phase g) *(f)* | redo the manual rollback (old = target, new = the release rolled back from) |
+| `op=rollback` (manual) *(g)* | redo the manual rollback (old = target, new = the release rolled back from). Until phase g adds `--rollback`, such a record makes every locking run exit 1 ("recovery not implemented yet"), nothing touched |
+
+**A rollback during recovery rejects the interrupted commit.** A crash isn't proof the commit is bad, but a `rolling-back` record can't tell a health failure from a recovery, and retrying automatically risks a crash loop that restarts every unit twice per poll. The WARN alert names it; push a new commit or run `--force` to retry. Any hook outcome other than "never ran" (`importing`, `imported`, `hook=yes`) holds instead, and unexpected phase/hook combinations always land on the hold side.
 
 Every switch of `current`, in deploy, rollback or recovery, goes through the same pin-then-switch step (see `unit.*` above).
 
@@ -271,7 +273,7 @@ Flow for `--tick` / `--deploy` / `--force`:
    - A rollback failure → **held** with `failed=rolling-back:<unit>`, link left where it is, no `rejected`. CRIT.
 10. **Commit** (journal `committing`), in replay-safe order: `git update-ref refs/deployed/<id> NEW` → `deployed` → `last_good` → `previous=<old>` (if any) → clear `rejected` → **prune** → journal `done` → INFO alert.
 
-**Prune** runs only as the last step of a commit (or its replay in phase f): every configured unit was just restarted onto the new id and passed health. It never runs during a rollback, a hold or any other recovery.
+**Prune** runs only as the last step of a commit (or its replay by reconcile): every configured unit was just restarted onto the new id and passed health. It never runs during a rollback, a hold or any other recovery.
 - **What's kept:**
   - the `KEEP_RELEASES` newest (by the id's timestamp, then its random suffix);
   - `deployed`, `last_good` and `previous`;

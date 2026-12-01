@@ -10,9 +10,10 @@ A per-project systemd timer polls the branch. When the branch tip changes, it bu
 - conf and permission checks, locking;
 - fetch and deploy decision;
 - build into release dirs;
-- switch, rolling restart with health checks, automatic rollback, commit and prune.
+- switch, rolling restart with health checks, automatic rollback, commit and prune;
+- crash recovery: an interrupted deploy is rolled back, finished or held on the next run.
 
-Still to come: crash recovery for interrupted deploys, operator commands (`--hold`, `--resume`, `--rollback`, `--status`), webhook alerts, the MySQL dump hook, `install.sh` with the systemd units, and the operator guide.
+Still to come: operator commands (`--hold`, `--resume`, `--rollback`, `--status`), webhook alerts, the MySQL dump hook, `install.sh` with the systemd units, and the operator guide.
 
 ## Documentation
 

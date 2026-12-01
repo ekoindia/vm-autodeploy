@@ -78,6 +78,7 @@ Stop and disable the unit first, then delete `APP_ROOT/state/unit.<unit>`. Other
 - **Deploy now:** `sudo -u deploy-my-api /opt/vm-autodeploy/deploy.sh my-api --deploy`.
 - **Rebuild the same commit:** use `--force` instead of `--deploy`. It always produces a new release id.
 - **Held:** read `APP_ROOT/state/HOLD` and `state/journal`. `--resume` arrives in phase g. Until then, clear a hold only after fixing the cause.
+- **After a crash, reboot or killed run:** nothing to do by hand. The next run (timer or manual) reads `state/journal` and recovers first, even if the project is disabled or inside its poll interval: an interrupted build is cleaned up, an interrupted switch or restart is rolled back, an interrupted commit is finished, and anything after `post_switch` is held. A deploy rolled back this way marks its commit rejected; push a new commit or run `--force` to retry it. "corrupt state" means the journal disagrees with the files, and a human must look.
 - **Exit codes:** 0 ok, skipped, or busy tick; 1 failure or refusal; 64 usage; 75 busy (manual).
 
 ## 5. Running the tests
