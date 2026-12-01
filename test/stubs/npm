@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Stub npm: log argv; exit code from npm.seq, else 0.
+# Stub npm: log argv and the working dir (npm.cwd); exit code from npm.seq, else 0.
 # shellcheck source=SCRIPTDIR/_lib.sh
 source "$(dirname "$0")/_lib.sh"
 log_call "$@"
+printf '%s\n' "$PWD" >>"$STUB_STATE/npm.cwd"
 if rc=$(next_seq npm); then exit "$rc"; fi
 exit 0

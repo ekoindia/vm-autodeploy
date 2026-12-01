@@ -3,10 +3,10 @@
 Git-poll auto-deploy for Node.js apps on shared Ubuntu VMs, built on systemd and bash. **The spec is [docs/PLAN.md](docs/PLAN.md). Read it fully before writing code.** It is the source of truth; if code and spec disagree, fix one of them on purpose and say which.
 
 ## Hard constraints
-- Use only bash 5, git, the ssh client, curl, flock, timeout, logger, tar, sudo and systemd. No Docker, no Python/Node in the tool itself, no new dependencies.
+- Use only bash 5, git, the ssh client, curl, flock, timeout, logger, tar, sudo and systemd, plus what Ubuntu's base system already ships (coreutils, util-linux `setsid`, procps `pgrep`/`ps`, `sed`, `gzip`). No Docker, no Python/Node in the tool itself, no new dependencies.
 - Targets are Ubuntu 24.04+ (bash 5, git ≥2.40, systemd ≥250). Don't support older distros such as RHEL 7.
 - `deploy.sh` never runs as root. Each project has its own deploy user. Root is used only for the per-unit `systemctl restart` sudoers whitelist.
-- No `set -x`. Secrets never go in argv or the logs.
+- No `set -x`. The tool never puts secrets in argv or in its own log lines. Build and hook output is masked for common patterns only (PLAN §4); a project must not print other secrets.
 
 ## Build order (TDD)
 1. `test/test.sh` and `test/stubs/`. Cases are in PLAN §12. The tests should fail first.

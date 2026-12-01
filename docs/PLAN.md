@@ -33,7 +33,7 @@ Goals:
 
 ## 3. Runtime prerequisites (all stock on Ubuntu 24.04)
 
-Always needed: bash, git, ssh client, curl, flock, timeout, logger, tar, sudo, systemd.
+Always needed: bash, git, ssh client, curl, flock, timeout, logger, tar, sudo, systemd. Also used, all from the base system: coreutils (`readlink`, `mktemp`, `sync`, `stat`…), util-linux `setsid`, procps `pgrep`/`ps`, `sed`, `gzip`.
 
 Per project, as needed:
 - Node from `/opt/node/<ver>`: official tarball, checksum pinned in this repo
@@ -67,7 +67,12 @@ Per project, as needed:
   - the conf, or any of its parent dirs up to `/`, is a symlink, isn't root-owned, or is group/world-writable. The path is checked as written, without resolving it, and before the conf is sourced. All conf keys are unset first, so the caller's environment can't fill in a missing key.
   - the project name doesn't match `^[a-z0-9-]+$`
 - A conf may `source` other files (e.g. `/opt/vm-autodeploy/hooks/…`). The tool does not check them: **the operator** must keep every sourced file under the same rules as the conf (root-owned, not group/world-writable, no symlink anywhere in its path).
-- No `set -x` anywhere. Hook and build output passes through a filter that masks `password=…`, `token=…` and `://user:pass@`. The webhook URL is passed to curl via `-K` config on stdin, never in argv.
+- No `set -x` anywhere. The tool never puts secrets in argv or in its own log lines. The webhook URL is passed to curl via `-K` config on stdin, never in argv.
+- **Build and hook output is masked, best effort.** It's captured to a private temp file (`state/step.*`, mode 600) and filtered before reaching journald. The filter masks:
+  - the value after `password`, `passwd`, `pwd`, `secret`, `token` or `api_key` / `api-key` followed by `=` or `:` (any case, with optional quotes and spaces);
+  - the whole userinfo of `scheme://…@`.
+
+  Output is printed only if masking succeeds, otherwise it's suppressed. Leftover raw files are removed at the start of every run. These patterns are the whole guarantee: **a project must not print any other secret** from its build or hooks.
 
 ## 5. Layout
 
@@ -137,7 +142,8 @@ Files in `state/`:
 - **Control:** `HOLD` (reason text), `last_poll`, `alerted_hold_at`, `lock_owner` (`pid=… since=…`, informational).
 - **Per-unit tracking:** `unit.<unit>` (the release id that unit was last restarted onto).
 - **DB:** `db_imported` (sha, or absent = unknown; only used by the DB hook).
-- **Write-ahead journal:** `journal` holds `phase=… old=<id> new=<id> unit=… ts=…`.
+- **Write-ahead journal:** `journal` is one line, `op=deploy|rollback phase=… old=<id|-> new=<id|-> unit=<unit|-> ts=<epoch>`. It's validated with a full regex, and per phase, before anything is deleted (e.g. `building` must name a real `new` id, and `old` must match `deployed`). Invalid → "corrupt state: journal", exit 1, nothing touched.
+- **Alert throttling:** `alerted_<key>_at` (epoch) for `hold`, `fetch` and `build`. A key alerts at most once an hour; a suppressed alert is still logged.
 
 Rules:
 - Every state write is `printf > tmp && sync tmp && mv tmp final && sync dir`.
@@ -156,7 +162,7 @@ Rules:
 
 | Interrupted phase | Action |
 |---|---|
-| `building` | delete `releases/.staging-*`, journal `done` (live never changed) |
+| `building` | delete `releases/.staging-<new>`, and also `releases/<new>` unless it is the deployed id (a crash after the rename leaves an unpublished release). Journal `done` (live never changed). Any failed removal leaves the journal at `building` for the next run |
 | `switching`, `restarting:*` | roll back: point `current` at `old`, restart **all** units, health-check, `rejected=new`; if that fails → HOLD |
 | `importing` (outcome unknown) | **HOLD**, never re-import automatically |
 | `imported` (DB done, restarts not started) | roll back the code only, then HOLD (old code vs new DB needs a human) |
@@ -201,11 +207,26 @@ Flow for `--tick` / `--deploy` / `--force`:
    - With `WATCH_PATHS`: `git diff --quiet CUR NEW -- $WATCH_PATHS`. Exit 0 → skip (the baseline stays `CUR`, so a later change still diffs against what's deployed). 1 → deploy. Anything else → treat as changed.
    - **Include every build input** in `WATCH_PATHS`: root `package.json`, lockfile, workspace deps.
 5. **Build** (journal `building`) in `releases/.staging-<id>`:
-   - `git archive NEW | tar -x`; check `PIPESTATUS`.
-   - Refuse (CRIT) if `.gitmodules` exists or `.gitattributes` uses `filter=lfs`; archive can't carry them.
-   - Link `SHARED_PATHS_PRE`. Run `build()` with `PATH=$NODE_BIN:$PATH`, `timeout $STEP_TIMEOUT`, output masked.
-   - Link `SHARED_PATHS`. Write `.release`. `mv` to `releases/<id>`.
-   - On failure: remove staging, WARN, exit 1. Live is untouched, and the SHA is **not** rejected (transient errors retry next poll).
+   - **Refusal checks** read the commit itself, not the extracted tree, so `export-ignore` can't hide anything. `git ls-tree -r -z` (NUL-safe) is scanned for:
+     - a root `.gitmodules` or any gitlink (mode 160000);
+     - any `.gitattributes`, anywhere, with a non-comment line holding a `filter=lfs` token (any case, CR stripped). This is a token rule that also catches `[attr]` macros; it does not evaluate effective attributes.
+
+     A hit sets `rejected=NEW` and sends CRIT. There's no HOLD: deterministic failures shouldn't block a fixed commit. A git error during inspection is a build failure, never "clean".
+   - `git archive NEW | tar -x --no-same-owner --no-same-permissions` under `timeout -k 10 $STEP_TIMEOUT`. Pipefail is checked. Git trees can't encode `..` or a symlink followed by a file inside it.
+   - **Steps** (`build()` now, `post_switch()` later) run in a child `bash` that re-sources the conf:
+     - default build is `npm ci && npm run build --if-present`, with `PATH=$NODE_BIN:$PATH`;
+     - working dir is staging or its `APP_SUBDIR`, which must exist and resolve inside staging;
+     - exported env: `PROJECT APP_ROOT STATE_DIR RELEASE_DIR NEW_SHA NEW_ID OLD_SHA OLD_ID`. `RELEASE_DIR` is the staging dir during `build` and `releases/<id>` for hooks.
+   - **Containment:** each step runs as `setsid timeout -k 10 $STEP_TIMEOUT …`, so `$!` is its own process group. After the step, the whole group is killed. That reaps background children a step left behind, which would otherwise keep the inherited lock and touch staging. If live (non-zombie) members remain 5s later, the step has failed.
+   - **If `deploy.sh` itself is killed outside systemd:** a surviving child keeps the lock, so nothing can overlap it, and it dies at its timeout. That costs only liveness, and the stale-lock warning shows it. Timer runs are contained by systemd's cgroup. A descendant that `setsid`s out on its own is out of scope.
+   - **Shared links:**
+     - each entry `p` links `releases/…/p` → `$APP_ROOT/shared/p`;
+     - the source must exist and resolve strictly inside `shared/`;
+     - the destination's parent must resolve inside staging (canonical `readlink`), so a repo symlink or an earlier link can't redirect it, and overlapping entries like `dist dist/logs` are refused;
+     - an existing destination is removed with `rm -rf` on the path itself, so a final symlink is never followed;
+     - `.` and `..` components are refused at conf load.
+   - Link `SHARED_PATHS_PRE`, run `build`, link `SHARED_PATHS`. Remove whatever sits at `.release`, then create it exclusively (`noclobber`) and fsync it. `mv -T` to `releases/<id>`, then fsync `releases/`.
+   - **On failure:** remove staging and any unpublished `releases/<id>`, journal `done` (only after cleanup succeeded), throttled WARN, exit 1. Live is untouched, and the SHA is **not** rejected (transient errors retry next poll). If cleanup or the journal write fails, the journal stays `building` and the next run's reconcile finishes it.
 6. **Switch** (journal `switching`): `ln -s <abs path> current.tmp && mv -T current.tmp current`.
 7. **Hook** (journal `importing`): run `post_switch()` if defined. Success → journal `imported`. Failure → HOLD, roll back code.
 8. **Rolling restart:** for each unit in order:
@@ -328,7 +349,7 @@ systemd/vm-autodeploy@.timer
 systemd/examples/{my-api@.service,my-service.service,my-backend.service}
 examples/{api-two-instances,single-build,monorepo-package}.conf
 test/test.sh              # assert-based, stubs on PATH, temp git repo; no framework. Exit 0 pass, 1 fail, 77 prereqs missing
-test/stubs/{sudo,systemctl,curl,mysql,mysqldump,npm,logger,id,ssh}  # + _lib.sh (call log, per-call .seq outcomes)
+test/stubs/{sudo,systemctl,curl,mysql,mysqldump,npm,logger,id,ssh}  # + _lib.sh (call log, per-call .seq outcomes); npm also records its cwd
 README.md                 # operate: status, logs, deploy now, rollback, HOLD/resume, DB restore, add project
 LICENSE                   # MIT
 ```

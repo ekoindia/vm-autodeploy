@@ -2,6 +2,8 @@
 # vm-autodeploy test suite: assert-based, stubs on PATH, temp git repos, no framework.
 # Usage: bash test/test.sh [case...]   (case = test function name without the t_ prefix)
 # Exit: 0 all passed; 1 any failure or unknown case; 77 prerequisites missing (nothing ran).
+# Tests write literal shell code into confs and fakes, so single-quoted $vars are intended throughout.
+# shellcheck disable=SC2016
 set -Eeuo pipefail
 umask 022
 
@@ -955,6 +957,481 @@ t_repo_allowlist() {
 	assert_conf_refused REPO 'REPO=http://host.invalid/x.git'
 	assert_conf_ok 'REPO=git@github.com:o/r.git'
 	assert_conf_ok 'REPO=ssh://git@ssh.github.com:443/o/r.git'
+}
+
+# ---------- phase d helpers ----------
+
+# Print published release dirs (no dot dirs) under releases/, one per line, sorted.
+release_dirs() { find "$APP_ROOT/releases" -mindepth 1 -maxdepth 1 ! -name '.*' -printf '%f\n' 2>/dev/null | sort; }
+
+# Print staging dirs left under releases/.
+staging_dirs() { find "$APP_ROOT/releases" -mindepth 1 -maxdepth 1 -name '.staging-*' -printf '%f\n' 2>/dev/null; }
+
+# Print the only published release id; fail unless there is exactly one.
+the_release() {
+	local ids
+	ids=$(release_dirs)
+	[[ -n "$ids" && "$(wc -l <<<"$ids")" == 1 ]] || fail "expected one release, got: [$ids]"
+	printf '%s\n' "$ids"
+}
+
+# Assert no live process matches <pattern> (with a short grace period).
+assert_no_proc() {
+	for _ in {1..10}; do
+		pgrep -f "$1" >/dev/null || return 0
+		sleep 0.3
+	done
+	fail "process still running: $1"
+}
+
+# Print the new= id recorded in state/journal.
+journal_new() { sed -n 's/.* new=\([^ ]*\) .*/\1/p' "$APP_ROOT/state/journal"; }
+
+# Commit the current origin worktree state with message <msg>; print the sha.
+origin_commit_all() {
+	git -C "$ORIGIN" add -A
+	git -C "$ORIGIN" commit -q -m "$1"
+	git -C "$ORIGIN" rev-parse HEAD
+}
+
+# ---------- phase d: build into staging ----------
+
+t_build_ok() {
+	write_conf
+	make_deploy
+	local tip id
+	tip=$(origin_tip)
+	run_deploy test --deploy
+	assert_rc 1
+	assert_grep "$OUT" 'switch not implemented'
+	id=$(the_release)
+	[[ "$id" =~ ^${tip:0:12}-[0-9]{8}T[0-9]{6}-[0-9a-f]{4}$ ]] || fail "bad release id $id"
+	assert_grep "$OUT" "^built $id$"
+	assert_eq "$(<"$APP_ROOT/releases/$id/built.txt")" ok
+	assert_grep "$APP_ROOT/releases/$id/README.md" fixture
+	assert_eq "$(<"$APP_ROOT/releases/$id/.release")" \
+		"$(printf 'sha=%s\nid=%s\nbuilt_at=%sZ' "$tip" "$id" "$(cut -d- -f2 <<<"$id")")"
+	assert_eq "$(staging_dirs)" ""
+	assert_grep "$APP_ROOT/state/journal" ' phase=done '
+	assert_no_file "$APP_ROOT/state/deployed"
+}
+
+t_build_journal() {
+	write_conf 'build() { cp "$STATE_DIR/journal" "$APP_ROOT/../journal.during"; }'
+	make_deploy
+	run_deploy test --deploy
+	local id
+	id=$(the_release)
+	assert_grep "$CASE_DIR/journal.during" "^op=deploy phase=building old=- new=$id unit=- ts=[0-9]+$"
+}
+
+t_build_failure() {
+	write_conf 'build() { echo attempt >> "$APP_ROOT/../attempts"; exit 3; }'
+	make_deploy
+	local first id
+	first=$(origin_tip)
+	origin_commit app.js v1 >/dev/null
+	id=$(seed_deployed "$first")
+	run_deploy test --deploy
+	assert_rc 1
+	assert_grep "$OUT" 'build of [0-9a-f]{12} failed'
+	assert_eq "$(release_dirs)" "$id"
+	assert_eq "$(staging_dirs)" ""
+	assert_no_file "$APP_ROOT/state/rejected"
+	assert_eq "$(<"$APP_ROOT/state/deployed")" "$id"
+	assert_grep "$STUB_STATE/journal.log" '\[WARN\] .* test: build of'
+	run_deploy test --deploy
+	assert_rc 1
+	assert_eq "$(wc -l <"$CASE_DIR/attempts")" 2
+}
+
+t_build_alert_throttled() {
+	write_conf 'build() { exit 3; }'
+	make_deploy
+	run_deploy test --deploy
+	run_deploy test --deploy
+	assert_eq "$(grep -c '\[WARN\].*build of' "$STUB_STATE/journal.log")" 1
+	assert_file "$APP_ROOT/state/alerted_build_at"
+	write_conf BRANCH=nope
+	run_deploy test --deploy
+	run_deploy test --deploy
+	assert_eq "$(grep -c '\[WARN\].*fetch failed' "$STUB_STATE/journal.log")" 1
+	assert_file "$APP_ROOT/state/alerted_fetch_at"
+}
+
+t_build_default_npm() {
+	origin_commit packages/backend/package.json '{}' >/dev/null
+	write_conf 'APP_SUBDIR=packages/backend' 'unset -f build'
+	make_deploy
+	run_deploy test --deploy
+	assert_grep "$OUT" 'switch not implemented'
+	assert_eq "$(grep '^npm ' "$STUB_LOG")" "$(printf 'npm ci\nnpm run build --if-present')"
+	assert_grep "$STUB_STATE/npm.cwd" '/releases/\.staging-[^/]+/packages/backend$'
+}
+
+t_build_env() {
+	local first new old_id id
+	first=$(origin_tip)
+	new=$(origin_commit app.js v2)
+	write_conf 'build() { env > "$APP_ROOT/../env.txt"; }'
+	make_deploy
+	old_id=$(seed_deployed "$first")
+	run_deploy test --deploy
+	id=$(release_dirs | grep -v "^$old_id$")
+	local env="$CASE_DIR/env.txt"
+	assert_grep "$env" "^PATH=$CASE_DIR/node/bin:"
+	assert_grep "$env" '^PROJECT=test$'
+	assert_grep "$env" "^APP_ROOT=$APP_ROOT$"
+	assert_grep "$env" "^STATE_DIR=$APP_ROOT/state$"
+	assert_grep "$env" "^RELEASE_DIR=$APP_ROOT/releases/\.staging-$id$"
+	assert_grep "$env" "^NEW_SHA=$new$"
+	assert_grep "$env" "^NEW_ID=$id$"
+	assert_grep "$env" "^OLD_SHA=$first$"
+	assert_grep "$env" "^OLD_ID=$old_id$"
+}
+
+t_build_timeout() {
+	write_conf STEP_TIMEOUT=1 'build() { sleep 29.456; }'
+	make_deploy
+	local start
+	start=$(date +%s)
+	run_deploy test --deploy
+	assert_rc 1
+	(($(date +%s) - start < 20)) || fail "build not cut off by STEP_TIMEOUT"
+	assert_grep "$OUT" 'rc 124'
+	assert_no_proc 'sleep 29\.456'
+	assert_eq "$(release_dirs)$(staging_dirs)" ""
+}
+
+t_build_ignores_term() {
+	write_conf STEP_TIMEOUT=1 "build() { trap '' TERM; sleep 29.567; }"
+	make_deploy
+	local start
+	start=$(date +%s)
+	run_deploy test --deploy
+	assert_rc 1
+	(($(date +%s) - start < 25)) || fail "TERM-ignoring build not killed"
+	assert_grep "$OUT" 'rc 137'
+	assert_no_proc 'sleep 29\.567'
+}
+
+t_build_background_child_reaped() {
+	write_conf 'build() { sleep 29.678 & echo ok > built.txt; }'
+	make_deploy
+	run_deploy test --deploy
+	assert_grep "$OUT" '^built '
+	assert_no_proc 'sleep 29\.678'
+	run_deploy test --deploy
+	[[ "$RC" != 75 ]] || fail "lock still held after the build finished"
+	assert_no_grep "$OUT" 'busy'
+}
+
+t_build_background_child_timeout() {
+	write_conf STEP_TIMEOUT=1 'build() { sleep 29.711 & sleep 30; }'
+	make_deploy
+	run_deploy test --deploy
+	assert_rc 1
+	assert_grep "$OUT" 'rc 124'
+	assert_no_proc 'sleep 29\.711'
+}
+
+t_build_parent_killed() {
+	write_conf STEP_TIMEOUT=60 "$(printf 'build() { if [[ -e %q ]]; then echo ok > built.txt; return; fi; sleep 4.2 & echo "password=hunter2"; : > %q; sleep 12; }' \
+		"$CASE_DIR/second" "$CASE_DIR/building")"
+	make_deploy
+	"$BASH" "$CASE_DIR/deploy.sh" test --deploy >"$CASE_DIR/first.out" 2>&1 &
+	local pid=$!
+	for _ in {1..100}; do
+		[[ -e "$CASE_DIR/building" ]] && break
+		sleep 0.1
+	done
+	assert_file "$CASE_DIR/building"
+	kill -9 "$pid"
+	wait "$pid" 2>/dev/null || true
+	run_deploy test --deploy
+	assert_rc 75
+	compgen -G "$APP_ROOT/state/step.*" >/dev/null || fail "expected the dead run's raw log to still exist"
+	for _ in {1..60}; do
+		flock -n "$APP_ROOT/state/.lock" true && break
+		sleep 0.5
+	done
+	touch "$CASE_DIR/second"
+	run_deploy test --deploy
+	assert_grep "$OUT" 'recovering interrupted build'
+	assert_grep "$OUT" '^built '
+	assert_no_grep "$OUT" 'hunter2'
+	if compgen -G "$APP_ROOT/state/step.*" >/dev/null; then fail "raw step log not removed"; fi
+	assert_eq "$(staging_dirs)" ""
+	the_release >/dev/null
+}
+
+t_build_recovery_points() {
+	write_conf
+	make_deploy
+	local point interrupted
+	for point in 'write:journal#1' build:extracted build:renamed build:synced; do
+		run env DIE_AT="$point" "$BASH" "$CASE_DIR/deploy.sh" test --force
+		[[ "$RC" == 137 ]] || fail "$point: expected kill (137), got $RC: $(<"$OUT")"
+		assert_grep "$APP_ROOT/state/journal" ' phase=building '
+		interrupted=$(journal_new)
+		run_deploy test --force
+		assert_grep "$OUT" "recovering interrupted build $interrupted"
+		assert_no_file "$APP_ROOT/releases/$interrupted"
+		assert_no_file "$APP_ROOT/releases/.staging-$interrupted"
+		assert_grep "$OUT" '^built '
+		assert_grep "$APP_ROOT/state/journal" ' phase=done '
+		run_deploy test --force
+		assert_no_grep "$OUT" 'recovering'
+	done
+}
+
+t_build_write_failures() {
+	write_conf 'build() { exit 3; }'
+	make_deploy
+	run env FAIL_AT='tmp:journal#2' "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+	assert_rc 1
+	assert_grep "$APP_ROOT/state/journal" ' phase=building '
+	assert_eq "$(staging_dirs)" ""
+	run_deploy test --deploy
+	assert_grep "$OUT" 'recovering interrupted build'
+	assert_grep "$APP_ROOT/state/journal" ' phase=done '
+	run env FAIL_AT='write:journal#2' "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+	assert_rc 1
+	assert_grep "$APP_ROOT/state/journal" ' phase=done '
+	assert_eq "$(release_dirs)$(staging_dirs)" ""
+	run_deploy test --deploy
+	assert_no_grep "$OUT" 'recovering'
+}
+
+t_corrupt_journal() {
+	write_conf
+	make_deploy
+	mkdir -p "$APP_ROOT/state" "$APP_ROOT/releases/aaaaaaaaaaaa-20260101T000000-abcd"
+	local line
+	for line in garbage 'op=deploy phase=building old=- new=../../x unit=- ts=1' \
+		'op=deploy phase=building old=- new=- unit=- ts=1'; do
+		printf '%s\n' "$line" >"$APP_ROOT/state/journal"
+		run_deploy test --deploy
+		assert_rc 1
+		assert_grep "$OUT" 'corrupt state: journal'
+	done
+	printf 'op=deploy phase=building old=- new=aaaaaaaaaaaa-20260101T000000-abcd unit=- ts=1\n' >"$APP_ROOT/state/journal"
+	echo garbage >"$APP_ROOT/state/deployed"
+	run_deploy test --deploy
+	assert_rc 1
+	assert_grep "$OUT" 'corrupt state'
+	assert_file "$APP_ROOT/releases/aaaaaaaaaaaa-20260101T000000-abcd"
+}
+
+t_build_masks_secrets() {
+	write_conf 'build() { echo "password=hunter2 Token : abc123 api_key=\"k3y\" https://u:p@ss@host.invalid/x"; sleep 1; echo "PASSWD=zz9" >&2; exit 1; }'
+	make_deploy
+	run_deploy test --deploy
+	assert_rc 1
+	local secret
+	for secret in hunter2 abc123 k3y 'p@ss' zz9; do assert_no_grep "$OUT" "$secret"; done
+	assert_grep "$OUT" 'password=\*\*\*'
+	assert_grep "$OUT" 'https://\*\*\*@host.invalid/x'
+	assert_grep "$OUT" 'PASSWD=\*\*\*'
+	(($(grep -n 'PASSWD=' "$OUT" | cut -d: -f1) < $(grep -n 'build of .* failed' "$OUT" | cut -d: -f1))) ||
+		fail "delayed build output must appear before the failure line"
+	run env FAIL_AT=step:mask "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+	assert_rc 1
+	assert_no_grep "$OUT" 'password='
+	assert_grep "$OUT" 'output suppressed'
+}
+
+t_refuse_submodule_lfs() {
+	write_conf
+	make_deploy
+	refused() {
+		local tip
+		tip=$(origin_tip)
+		run_deploy test --deploy
+		if [[ "$RC" != 1 ]] || ! grep -q "refusing ${tip:0:12}" "$OUT"; then fail "$1: not refused: $(<"$OUT")"; fi
+		assert_eq "$(<"$APP_ROOT/state/rejected")" "$tip"
+		assert_eq "$(release_dirs)$(staging_dirs)" ""
+	}
+	origin_commit .gitmodules '[submodule "x"]' >/dev/null
+	refused gitmodules
+	assert_eq "$(grep -c '\[CRIT\].*refusing' "$STUB_STATE/journal.log")" 1
+	run_deploy test --deploy
+	assert_rc 0
+	assert_grep "$OUT" 'was rejected'
+	assert_eq "$(grep -c '\[CRIT\].*refusing' "$STUB_STATE/journal.log")" 1
+	git -C "$ORIGIN" rm -q .gitmodules
+	git -C "$ORIGIN" update-index --add --cacheinfo "160000,$(origin_tip),sub"
+	git -C "$ORIGIN" commit -q -m gitlink
+	refused gitlink
+	git -C "$ORIGIN" rm -q --cached sub
+	local weird=$'we\tird\ndir'
+	mkdir -p "$ORIGIN/$weird"
+	printf '*.bin   filter=lfs  -text\n' >"$ORIGIN/$weird/.gitattributes"
+	origin_commit_all lfs-nested >/dev/null
+	refused "nested lfs"
+	rm -rf "${ORIGIN:?}/$weird"
+	local attrs
+	for attrs in '[attr]big filter=lfs\n*.bin big\n' '"a b.bin" filter=lfs\n' '*.bin filter=lfs\r\n' '*.bin FILTER=LFS\n'; do
+		printf '%b' "$attrs" >"$ORIGIN/.gitattributes"
+		origin_commit_all "attrs $attrs" >/dev/null
+		refused "attrs $attrs"
+	done
+	printf '.gitmodules export-ignore\n' >"$ORIGIN/.gitattributes"
+	echo '[submodule "y"]' >"$ORIGIN/.gitmodules"
+	origin_commit_all export-ignore >/dev/null
+	refused export-ignore
+	rm "$ORIGIN/.gitmodules"
+	printf '# filter=lfs\n*.bin -filter\n' >"$ORIGIN/.gitattributes"
+	origin_commit_all allowed >/dev/null
+	run_deploy test --deploy
+	assert_grep "$OUT" '^built '
+}
+
+t_shared_paths() {
+	mkdir -p "$APP_ROOT/shared/dist/logs" "$APP_ROOT/shared/dist/config"
+	echo env >"$APP_ROOT/shared/.env"
+	echo cfg >"$APP_ROOT/shared/dist/config/local.js"
+	write_conf 'SHARED_PATHS_PRE=.env' 'SHARED_PATHS="dist/logs dist/config/local.js"' \
+		'build() { [[ -L .env ]] || exit 9; rm -rf dist; mkdir -p dist/logs; echo built > dist/app.js; }'
+	make_deploy
+	run_deploy test --deploy
+	assert_grep "$OUT" '^built '
+	local id path
+	id=$(the_release)
+	for path in .env dist/logs dist/config/local.js; do
+		[[ -L "$APP_ROOT/releases/$id/$path" ]] || fail "$path is not a symlink"
+		assert_eq "$(readlink "$APP_ROOT/releases/$id/$path")" "$APP_ROOT/shared/$path"
+	done
+	assert_eq "$(<"$APP_ROOT/releases/$id/dist/app.js")" built
+}
+
+t_shared_missing_source() {
+	write_conf 'SHARED_PATHS=logs'
+	make_deploy
+	run_deploy test --deploy
+	assert_rc 1
+	assert_grep "$OUT" 'shared path logs'
+	assert_eq "$(release_dirs)$(staging_dirs)" ""
+}
+
+t_shared_escape() {
+	local outside="$CASE_DIR/outside"
+	mkdir -p "$outside" "$APP_ROOT/shared/dist/logs" "$APP_ROOT/shared/logs" "$APP_ROOT/shared/dangling"
+	echo keep >"$outside/sentinel"
+	ln -s "$outside" "$ORIGIN/dist"
+	origin_commit_all dist-escape >/dev/null
+	write_conf 'SHARED_PATHS=dist/logs'
+	make_deploy
+	run_deploy test --deploy
+	assert_rc 1
+	assert_grep "$OUT" 'escapes'
+	assert_no_file "$outside/logs"
+	rm "$ORIGIN/dist"
+	ln -s "$outside/sentinel" "$ORIGIN/logs"
+	ln -s /nonexistent-vmad-target "$ORIGIN/dangling"
+	origin_commit_all final-symlinks >/dev/null
+	write_conf 'SHARED_PATHS="logs dangling"'
+	run_deploy test --deploy
+	assert_grep "$OUT" '^built '
+	local id
+	id=$(the_release)
+	assert_eq "$(readlink "$APP_ROOT/releases/$id/logs")" "$APP_ROOT/shared/logs"
+	assert_eq "$(readlink "$APP_ROOT/releases/$id/dangling")" "$APP_ROOT/shared/dangling"
+	assert_eq "$(<"$outside/sentinel")" keep
+	write_conf 'SHARED_PATHS="dist dist/logs"'
+	run_deploy test --force
+	assert_rc 1
+	assert_grep "$OUT" 'escapes'
+	rm -rf "$APP_ROOT/shared/logs"
+	ln -s "$outside" "$APP_ROOT/shared/logs"
+	write_conf 'SHARED_PATHS=logs'
+	run_deploy test --force
+	assert_rc 1
+	assert_grep "$OUT" 'outside shared'
+	assert_eq "$(ls -A "$outside")" sentinel
+}
+
+t_app_subdir_escape() {
+	mkdir -p "$CASE_DIR/outside"
+	ln -s "$CASE_DIR/outside" "$ORIGIN/pkg"
+	origin_commit_all pkg-escape >/dev/null
+	write_conf 'APP_SUBDIR=pkg' 'build() { touch "$APP_ROOT/../ran"; }'
+	make_deploy
+	run_deploy test --deploy
+	assert_rc 1
+	assert_grep "$OUT" 'APP_SUBDIR'
+	assert_no_file "$CASE_DIR/ran"
+	write_conf 'APP_SUBDIR=nope'
+	run_deploy test --deploy
+	assert_rc 1
+	assert_grep "$OUT" 'APP_SUBDIR'
+}
+
+t_app_root_symlink() {
+	ln -s "$APP_ROOT" "$CASE_DIR/app-link"
+	mkdir -p "$APP_ROOT/shared/logs"
+	write_conf "$(printf 'APP_ROOT=%q' "$CASE_DIR/app-link")" 'SHARED_PATHS=logs'
+	make_deploy
+	run_deploy test --deploy
+	assert_grep "$OUT" '^built '
+}
+
+t_archive_failures() {
+	write_conf
+	make_deploy
+	mkdir -p "$CASE_DIR/fakebin"
+	printf '#!/bin/sh\nexit 2\n' >"$CASE_DIR/fakebin/tar"
+	chmod +x "$CASE_DIR/fakebin/tar"
+	run env PATH="$CASE_DIR/fakebin:$PATH" "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+	assert_rc 1
+	assert_grep "$OUT" 'build of .* failed'
+	assert_eq "$(release_dirs)$(staging_dirs)" ""
+	rm "$CASE_DIR/fakebin/tar"
+	printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = archive ] && exit 3; done\nexec %s "$@"\n' "$(command -v git)" >"$CASE_DIR/fakebin/git"
+	chmod +x "$CASE_DIR/fakebin/git"
+	run env PATH="$CASE_DIR/fakebin:$PATH" "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+	assert_rc 1
+	assert_grep "$OUT" 'build of .* failed'
+	assert_eq "$(release_dirs)$(staging_dirs)" ""
+}
+
+t_dotrelease_never_followed() {
+	mkdir -p "$CASE_DIR/outside"
+	echo keep >"$CASE_DIR/outside/target"
+	ln -s "$CASE_DIR/outside/target" "$ORIGIN/.release"
+	local tip id
+	tip=$(origin_commit_all release-link)
+	write_conf
+	make_deploy
+	run_deploy test --deploy
+	id=$(the_release)
+	assert_eq "$(head -n 1 "$APP_ROOT/releases/$id/.release")" "sha=$tip"
+	assert_eq "$(<"$CASE_DIR/outside/target")" keep
+	git -C "$ORIGIN" rm -q .release
+	git -C "$ORIGIN" commit -q -m no-release-link
+	write_conf 'build() { mkdir .release; }'
+	rm -rf "$APP_ROOT/releases/$id"
+	run_deploy test --deploy
+	id=$(the_release)
+	[[ -f "$APP_ROOT/releases/$id/.release" ]] || fail ".release is not a regular file"
+}
+
+t_release_ids_unique() {
+	write_conf
+	make_deploy
+	run_deploy test --force
+	run_deploy test --force
+	assert_eq "$(release_dirs | wc -l)" 2
+}
+
+t_short_builds_repeated() {
+	write_conf 'build() { true; }'
+	make_deploy
+	for _ in {1..10}; do
+		run_deploy test --force
+		assert_grep "$OUT" '^built '
+		assert_no_grep "$OUT" 'left processes'
+	done
 }
 
 # ---------- runner ----------
