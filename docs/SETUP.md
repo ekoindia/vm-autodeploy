@@ -77,7 +77,11 @@ Stop and disable the unit first, then delete `APP_ROOT/state/unit.<unit>`. Other
 - **Logs:** `journalctl -u vm-autodeploy@my-api` (runs), or `journalctl -t vm-autodeploy` (alerts).
 - **Deploy now:** `sudo -u deploy-my-api /opt/vm-autodeploy/deploy.sh my-api --deploy`.
 - **Rebuild the same commit:** use `--force` instead of `--deploy`. It always produces a new release id.
-- **Held:** read `APP_ROOT/state/HOLD` and `state/journal`. `--resume` arrives in phase g. Until then, clear a hold only after fixing the cause.
+- **Status:** `deploy.sh my-api --status` (read-only, no lock): hold reason, journal, live link, deployed/last_good/previous/rejected, last poll and every unit pin, flagged `stale` or `unresolved`.
+- **Pause / un-pause:** `--hold "reason"` / `--resume`. A hold blocks `--tick`, `--deploy` and `--force` and re-alerts CRIT hourly.
+- **Roll back:** `--rollback` (to `previous`) or `--rollback <id>`. It holds first, makes that release live on every unit, records it as deployed and rejects the commit rolled back from. Run `--resume` once a fix has landed.
+- **Held deploy:** `--resume` refuses while `current` isn't the deployed release or a unit pin is unresolved. Make one release live first: `--rollback <deployed id>` to go back, or `--rollback <held id>` to keep the new one. A held *first* deploy whose release is broken: stop the units, delete `APP_ROOT/current` and `state/unit.*`, then `--resume`.
+- **Webhook alerts:** set `ALERT_WEBHOOK_FILE` in the conf to a file holding exactly one `https://…` incoming-webhook URL and a final newline, owned by `deploy-my-api` mode 600 (or `root:deploy-my-api` 640), and not a symlink. Never put the URL in the conf itself.
 - **After a crash, reboot or killed run:** nothing to do by hand. The next run (timer or manual) reads `state/journal` and recovers first, even if the project is disabled or inside its poll interval: an interrupted build is cleaned up, an interrupted switch or restart is rolled back, an interrupted commit is finished, and anything after `post_switch` is held. A deploy rolled back this way marks its commit rejected; push a new commit or run `--force` to retry it. "corrupt state" means the journal disagrees with the files, and a human must look.
 - **Exit codes:** 0 ok, skipped, or busy tick; 1 failure or refusal; 64 usage; 75 busy (manual).
 

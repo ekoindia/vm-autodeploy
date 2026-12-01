@@ -218,18 +218,27 @@ clear_state() {
 	fault "clear:$1" || return 1
 }
 
+# Print <text> as a HOLD/journal reason: secrets masked first, then only [REASON_CHARS], max 200 chars.
+# A mask failure suppresses the text rather than passing it through.
+sanitize() {
+	local masked
+	masked=$(printf '%s\n' "$1" | mask) || masked='(reason suppressed: mask failed)'
+	printf '%s' "$masked" | tr -c "$REASON_CHARS" '_' | head -c 200
+}
+
 # Stop with a terminal "held" journal record (failed phase + reason), then HOLD and a CRIT alert. Exits 1.
 hold_deploy() {
 	local failed=$1 reason
-	reason=$(printf '%s' "$2" | tr -c "$REASON_CHARS" '_' | head -c 200)
+	reason=$(sanitize "$2")
 	write_state journal "op=$JOURNAL_OP phase=held old=${OLD_ID:--} new=${NEW_ID:--} unit=- hook=$JOURNAL_HOOK ts=$(date +%s) failed=$failed reason=$reason" ||
 		die 1 "cannot write the held journal record"
 	write_state HOLD "$reason" || die 1 "cannot write HOLD"
 	alert CRIT "held: $reason"
+	write_state alerted_hold_at "$(date +%s)" || log "WARN could not record alerted_hold_at"
 	exit 1
 }
 
-# Log an alert and send it to journald via logger (webhook: phase g). LEVEL is INFO, WARN or CRIT.
+# Log an alert (secrets masked) to stderr, journald (logger) and the webhook. LEVEL is INFO, WARN or CRIT.
 alert() {
 	local level=$1 prio=crit line
 	shift
@@ -237,9 +246,35 @@ alert() {
 	INFO) prio=info ;;
 	WARN) prio=warning ;;
 	esac
-	line="[$level] ${HOSTNAME:-unknown} $PROJECT: $*"
+	line=$(printf '%s\n' "[$level] ${HOSTNAME:-unknown} $PROJECT: $*" | mask) ||
+		line="[$level] $PROJECT: (alert text suppressed: mask failed)"
 	log "$line"
 	logger -t vm-autodeploy -p "user.$prio" -- "$line" 2>/dev/null || true
+	send_webhook "$line"
+}
+
+# POST {"text": <line>} to the URL in ALERT_WEBHOOK_FILE. The URL reaches curl only on stdin (-K -), never argv or
+# logs; every control byte is \u-escaped (byte-wise, LC_ALL=C). Failures are logged and ignored.
+send_webhook() {
+	local LC_ALL=C text=$1 url i hex ctl esc bs="\\" q='"' rc=0
+	local url_re='^https?://[^"\\[:space:][:cntrl:]]+$'
+	[[ -n "${ALERT_WEBHOOK_FILE:-}" ]] || return 0
+	if ! read_lines "$ALERT_WEBHOOK_FILE" 1 2048 || ! [[ "${LINES[0]}" =~ $url_re ]]; then
+		log "webhook skipped: ALERT_WEBHOOK_FILE is unreadable or not one http(s) URL"
+		return 0
+	fi
+	url=${LINES[0]}
+	text=${text//"$bs"/"$bs$bs"}
+	text=${text//"$q"/"$bs$q"}
+	for i in {1..31} 127; do
+		printf -v hex '%02x' "$i"
+		printf -v ctl '%b' "\\x$hex"
+		printf -v esc '\\u%04x' "$i"
+		text=${text//"$ctl"/"$esc"}
+	done
+	printf 'url = "%s"\n' "$url" | curl -q -s -o /dev/null -m 5 -K - -H 'Content-Type: application/json' \
+		--data-binary "{\"text\":\"$text\"}" 2>/dev/null || rc=$?
+	((rc == 0)) || log "webhook delivery failed (rc $rc)"
 }
 
 # Alert at most once an hour per <key> (state/alerted_<key>_at); a suppressed alert is still logged.
@@ -287,15 +322,6 @@ take_lock() {
 	write_state lock_owner "pid=$$ since=$(date +%s)"
 }
 
-# --status: read-only, takes no lock and creates nothing.
-show_status() {
-	if [[ ! -d "$STATE_DIR" ]]; then
-		echo "$PROJECT: not initialized"
-		return 0
-	fi
-	echo "$PROJECT: status not implemented yet"
-}
-
 # EXIT trap: after any fetch attempt, stamp state/last_poll at run completion. Never hides an earlier failure.
 # shellcheck disable=SC2317 # invoked via trap
 on_exit() {
@@ -309,12 +335,20 @@ on_exit() {
 
 # ---------- fetch and decide ----------
 
-# Exit 0 while state/HOLD exists, logging its first line without control characters (max 200 chars).
-check_hold() {
-	[[ -e "$STATE_DIR/HOLD" ]] || return 0
+# Print HOLD's first line for logs: secrets masked, control characters stripped, max 200 chars.
+hold_reason() {
 	local reason
-	reason=$(head -n 1 "$STATE_DIR/HOLD" 2>/dev/null | tr -d '[:cntrl:]' | head -c 200 || true)
-	die 0 "held: ${reason:-no reason given}; run --resume to clear"
+	reason=$(head -n 1 -- "$STATE_DIR/HOLD" 2>/dev/null | mask | tr -d '[:cntrl:]' | head -c 200) || true
+	printf '%s' "${reason:-no reason given}"
+}
+
+# Exit 0 while state/HOLD exists, re-alerting CRIT at most hourly.
+check_hold() {
+	[[ -e "$STATE_DIR/HOLD" || -L "$STATE_DIR/HOLD" ]] || return 0
+	local reason
+	reason=$(hold_reason)
+	alert_throttled hold CRIT "held: $reason"
+	die 0 "held: $reason; run --resume to clear"
 }
 
 # --tick only: exit 0 quietly when disabled or POLL_INTERVAL hasn't passed since state/last_poll.
@@ -407,8 +441,22 @@ reconcile() {
 	*/held) recover_held ;;
 	deploy/building) recover_building "$old" "$new" ;;
 	deploy/*) recover_deploy "$phase" "$old" "$new" "$hook" ;;
-	*) die 1 "interrupted $op/$phase: recovery not implemented yet" ;; # op=rollback: phase g
+	rollback/rolling-back) recover_rollback "$old" "$new" ;;
+	*) die 1 "corrupt state: unexpected journal record $op/$phase" ;;
 	esac
+}
+
+# Journal op=rollback rolling-back: check the record is exactly what manual_rollback writes, redo it, then stop
+# (still held) whatever the mode, so a --resume that triggered the recovery can't clear the HOLD in the same run.
+recover_rollback() {
+	local target=$1 from=$2
+	if [[ "$STATE_VALUE" != "op=rollback phase=rolling-back old=$target new=$from unit=- hook=no ts="* ||
+		"$STATE_VALUE" == *" failed="* ]] || ! release_sha "$target"; then
+		die 1 "corrupt state: journal rollback record is invalid"
+	fi
+	log "recovering interrupted rollback to $target"
+	manual_rollback "$target" "${from#-}"
+	die 0 "recovered interrupted manual rollback to $target; held until --resume"
 }
 
 # Journal switching..committing (op=deploy): validate the record before any side effect, then roll back to old,
@@ -747,19 +795,25 @@ deploy_failed() {
 	rollback_deploy "$FAIL_REASON"
 }
 
+# Pin <id> for every unit, switch current to it, restart and health-check every unit onto it; hold on failure.
+restore_release() {
+	local id=$1 i rc
+	pin_all "$id" || hold_deploy rolling-back "unit $OVERFLOW_UNIT has too many unresolved releases"
+	switch_to "$id"
+	for i in "${!UNITS[@]}"; do
+		rc=0
+		restart_unit "$i" "$id" || rc=$?
+		((rc == 0)) || hold_deploy "rolling-back:${UNITS[$i]}" "rollback to $id failed: $FAIL_REASON"
+	done
+}
+
 # Automatic rollback (op=deploy phase=rolling-back): back to OLD_ID, restart and health-check every unit, then
 # record NEW as rejected. Failure → held with the link left where it is. Exits 1.
 rollback_deploy() {
-	local why=$1 i rc
+	local why=$1
 	journal rolling-back
 	release_sha "$OLD_ID" || hold_deploy rolling-back "old release $OLD_ID is unusable; $why"
-	pin_all "$OLD_ID" || hold_deploy rolling-back "unit $OVERFLOW_UNIT has too many unresolved releases"
-	switch_to "$OLD_ID"
-	for i in "${!UNITS[@]}"; do
-		rc=0
-		restart_unit "$i" "$OLD_ID" || rc=$?
-		((rc == 0)) || hold_deploy "rolling-back:${UNITS[$i]}" "rollback to $OLD_ID failed: $FAIL_REASON"
-	done
+	restore_release "$OLD_ID"
 	write_state rejected "$NEW_SHA" || die 1 "cannot write state/rejected"
 	journal "done"
 	alert WARN "rolled back ${NEW_SHA:0:12} ($NEW_ID) to $OLD_ID: $why"
@@ -850,6 +904,150 @@ deploy_release() {
 	commit_release
 }
 
+# ---------- operator modes ----------
+
+# True if <unit> is configured in SERVICES.
+is_configured() {
+	local unit
+	for unit in "${UNITS[@]}"; do [[ "$unit" != "$1" ]] || return 0; done
+	return 1
+}
+
+# WARN when state/db_imported names a commit that <sha> doesn't contain (<what> names it): the DB is never rolled back.
+warn_db_newer() {
+	read_state db_imported "$SHA_RE" || return 0
+	git -C "$REPO_DIR" merge-base --is-ancestor "$STATE_VALUE" "$1" 2>/dev/null ||
+		log "WARN the DB was imported at ${STATE_VALUE:0:12}, which $2 doesn't contain; the DB is not rolled back"
+}
+
+# --hold [reason...]: write HOLD (masked, sanitized). The journal is untouched, so an automatic held record stays.
+hold_mode() {
+	local reason
+	reason=$(sanitize "${*:-held by operator}")
+	write_state HOLD "$reason" || die 1 "cannot write HOLD"
+	alert INFO "held by operator: $reason"
+	write_state alerted_hold_at "$(date +%s)" || log "WARN could not record alerted_hold_at"
+}
+
+# --resume: refuse unless one release is consistently live (current, deployed and every configured unit pin agree),
+# warn about stale unit files and a newer DB, then journal done, alert stamp and HOLD cleared, in that order.
+resume_mode() {
+	local unit file target='' rc fix="make one release live with --rollback <id>, then --resume"
+	[[ -e "$STATE_DIR/HOLD" || -L "$STATE_DIR/HOLD" ]] || die 0 "not held"
+	load_current
+	if [[ -L "$APP_ROOT/current" ]]; then
+		target=$(readlink -- "$APP_ROOT/current")
+	elif [[ -e "$APP_ROOT/current" ]]; then
+		target="$APP_ROOT/current (not a symlink)"
+	fi
+	[[ "$target" == "${DEPLOYED_ID:+$RELEASES_DIR/$DEPLOYED_ID}" ]] ||
+		die 1 "resume refused: current is ${target:-absent} but deployed is ${DEPLOYED_ID:-absent}; $fix"
+	for unit in "${UNITS[@]}"; do
+		rc=0
+		read_state "unit.$unit" "$UNIT_STATE_RE" || rc=$?
+		if ((rc == 1)) || [[ "$rc" == 0 && -n "$DEPLOYED_ID" && "$STATE_VALUE" == "$DEPLOYED_ID" ]]; then continue; fi
+		die 1 "resume refused: state/unit.$unit is not resolved to ${DEPLOYED_ID:-a deployed release}; $fix"
+	done
+	for file in "$STATE_DIR"/unit.*; do
+		unit=${file##*/unit.}
+		if [[ -e "$file" && "$file" != *.tmp ]] && ! is_configured "$unit"; then
+			log "WARN state/unit.${unit//[^A-Za-z0-9@._-]/?} is stale (not in SERVICES): stop and disable it, then delete the file"
+		fi
+	done
+	[[ -z "$DEPLOYED_ID" ]] || warn_db_newer "$CUR" "deployed $DEPLOYED_ID"
+	write_state journal "op=deploy phase=done old=- new=- unit=- hook=no ts=$(date +%s)" || die 1 "cannot write the journal"
+	clear_state alerted_hold_at || die 1 "cannot clear state/alerted_hold_at"
+	clear_state HOLD || die 1 "cannot remove HOLD"
+	log "resumed: deploys continue on the next run"
+}
+
+# Make release <target> live under HOLD (--rollback and its recovery): HOLD first, journal op=rollback, restore every
+# unit, then ref, deployed, rejected=<from>'s sha (when <from> is a release with another sha) and journal done.
+manual_rollback() {
+	local target=$1 from=$2 sha
+	release_sha "$target" || die 1 "release $target is missing or invalid"
+	sha=$RELEASE_SHA
+	write_state HOLD "manual rollback to $target" || die 1 "cannot write HOLD"
+	JOURNAL_OP=rollback JOURNAL_HOOK=no OLD_ID=$target NEW_ID=$from
+	journal rolling-back || die 1 "cannot write the journal"
+	restore_release "$target"
+	git -C "$REPO_DIR" update-ref "refs/deployed/$target" "$sha" ||
+		log "WARN cannot write refs/deployed/$target (is the commit missing from repo.git?)"
+	write_state deployed "$target" || die 1 "cannot write state/deployed"
+	if [[ -n "$from" ]] && release_sha "$from" && [[ "$RELEASE_SHA" != "$sha" ]]; then
+		write_state rejected "$RELEASE_SHA" || die 1 "cannot write state/rejected"
+	fi
+	journal "done" || die 1 "cannot write the journal"
+	warn_db_newer "$sha" "release $target"
+	alert WARN "manual rollback to $target done; held until --resume"
+}
+
+# --rollback [id]: make <id> (default: state/previous) live; "from" is the release current points at, if any.
+rollback_mode() {
+	local target=${1:-} from=''
+	if [[ -n "$target" ]]; then
+		[[ "$target" =~ ^$ID_RE$ ]] || usage
+	else
+		read_state previous "$ID_RE" || die 1 "no previous release; give an id"
+		target=$STATE_VALUE
+	fi
+	[[ ! -e "$APP_ROOT/current" || -L "$APP_ROOT/current" ]] ||
+		die 1 "$APP_ROOT/current is not a symlink; refusing to roll back"
+	if [[ -L "$APP_ROOT/current" ]]; then
+		from=$(basename -- "$(readlink -- "$APP_ROOT/current")")
+		[[ "$from" =~ ^$ID_RE$ ]] || from=''
+	fi
+	manual_rollback "$target" "$from"
+}
+
+# Print state/<name> for --status: its value, "-" when absent, "invalid" or "unreadable". Never exits.
+status_value() {
+	local value rc=0
+	if [[ ! -e "$STATE_DIR/$1" && ! -L "$STATE_DIR/$1" ]]; then
+		echo -
+		return 0
+	fi
+	value=$(read_state "$1" "$2" "${3:-512}" 2>/dev/null && printf '%s' "$STATE_VALUE") || rc=$?
+	case "$rc" in
+	0) printf '%s\n' "$value" ;;
+	2) echo invalid ;;
+	*) echo unreadable ;;
+	esac
+}
+
+# --status: print state read-only; no lock, nothing created or cleaned, fields may be mid-deploy inconsistent.
+show_status() {
+	local name value file unit note n now current=-
+	if [[ ! -d "$STATE_DIR" ]]; then
+		echo "$PROJECT: not initialized"
+		return 0
+	fi
+	echo "$PROJECT (read without the lock; fields can be mid-deploy inconsistent)"
+	if [[ -e "$STATE_DIR/HOLD" || -L "$STATE_DIR/HOLD" ]]; then echo "held: $(hold_reason)"; else echo "held: no"; fi
+	echo "journal: $(status_value journal "$JOURNAL_RE" 1024)"
+	if [[ -L "$APP_ROOT/current" ]]; then current=$(basename -- "$(readlink -- "$APP_ROOT/current")"); fi
+	echo "current: ${current//[^A-Za-z0-9._-]/?}"
+	value=$(status_value deployed "$ID_RE")
+	if [[ "$value" =~ ^$ID_RE$ ]] && release_sha "$value"; then value+=" (${RELEASE_SHA:0:12})"; fi
+	echo "deployed: $value"
+	for name in last_good previous; do echo "$name: $(status_value "$name" "$ID_RE")"; done
+	for name in rejected db_imported; do echo "$name: $(status_value "$name" "$SHA_RE")"; done
+	value=$(status_value last_poll '[0-9]{1,12}')
+	now=$(date +%s)
+	if [[ "$value" =~ ^[0-9]+$ ]]; then value+=" ($((now - 10#$value))s ago)"; fi
+	echo "last_poll: $value"
+	for file in "$STATE_DIR"/unit.*; do
+		if [[ (! -e "$file" && ! -L "$file") || "$file" == *.tmp ]]; then continue; fi
+		unit=${file##*/unit.}
+		value=$(status_value "unit.$unit" "$UNIT_STATE_RE")
+		note=''
+		is_configured "$unit" || note+=' (stale: not in SERVICES)'
+		n=$(wc -w <<<"$value")
+		((n <= 1)) || note+=" (unresolved: $n candidates)"
+		echo "unit ${unit//[^A-Za-z0-9@._-]/?}: $value$note"
+	done
+}
+
 # ---------- main ----------
 
 # Sanity checks, conf, lock, then the selected mode.
@@ -885,7 +1083,10 @@ main() {
 		build_release
 		deploy_release
 		;;
-	*) die 1 "$MODE: not implemented yet" ;;
+	--hold) hold_mode "${MODE_ARGS[@]}" ;;
+	--resume) resume_mode ;;
+	--rollback) rollback_mode "${MODE_ARGS[@]}" ;;
+	*) die 1 "$MODE: not implemented yet (phase h)" ;;
 	esac
 }
 

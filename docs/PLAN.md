@@ -183,7 +183,7 @@ Rules:
 | `rolling-back` (`op=deploy`, automatic) | redo the rollback; failure → held. `rejected` may already be written; it's rewritten with the same value |
 | `committing` (any hook) | validate the record (new release and its `.release`, `current` → it, `old` a valid release when set), then replay the commit writes and prune, then done |
 | `held` | recreate `HOLD` from the record's reason if it's missing; nothing else (idempotent) |
-| `op=rollback` (manual) *(g)* | redo the manual rollback (old = target, new = the release rolled back from). Until phase g adds `--rollback`, such a record makes every locking run exit 1 ("recovery not implemented yet"), nothing touched |
+| `op=rollback phase=rolling-back` (manual) | the record must be exactly what `--rollback` writes (`old=<target>` a valid release, `new=<from id or ->`, `unit=-`, `hook=no`, no `failed=`), else corrupt. Redo the manual rollback with the recorded from, then exit 0 still held, whatever the mode (so a `--resume` that triggered the recovery can't clear the HOLD in the same run). Any other `op=rollback` phase except `done`/`held` is corrupt |
 
 **A rollback during recovery rejects the interrupted commit.** A crash isn't proof the commit is bad, but a `rolling-back` record can't tell a health failure from a recovery, and retrying automatically risks a crash loop that restarts every unit twice per poll. The WARN alert names it; push a new commit or run `--force` to retry. Any hook outcome other than "never ran" (`importing`, `imported`, `hook=yes`) holds instead, and unexpected phase/hook combinations always land on the hold side.
 
@@ -200,13 +200,13 @@ Modes:
 | `--force` | rebuild and deploy the tip even if it's unchanged or rejected; always a **new** id |
 | `--rollback [id]` | default target: previous release |
 | `--hold [reason]` / `--resume` | pause / un-pause deploys |
-| `--import-db` | run the DB hook once |
-| `--db-baseline <sha>` | record `db_imported` without importing, after a manual restore |
+| `--import-db` | run the DB hook once (phase h, with the hook) |
+| `--db-baseline <sha>` | record `db_imported` without importing, after a manual restore (phase h) |
 | `--status` | print state |
 
 **Every mode except `--status` takes the same `flock -E 75 -w 5 state/.lock`.** Busy → exit 0 (tick) or exit 75 (manual). Any other lock failure is an error (exit 1), never "busy". The holder writes `state/lock_owner` (`pid=… since=<epoch>`). A busy run reports it, warns when it's older than an hour, and treats a malformed or future value as "owner unknown" (the file is parsed strictly, never evaluated). Child processes inherit the lock fd on purpose: if `deploy.sh` dies, a surviving build or hook keeps the lock until its `timeout` kills it.
 
-`--status` is read-only: it takes no lock and creates nothing ("not initialized" before the first run). Its fields can be mid-deploy inconsistent.
+`--status` is read-only: it takes no lock, creates and cleans nothing ("not initialized" before the first run), and never fails on bad state: each field prints its value, `-` (absent), `invalid` or `unreadable`. It shows HOLD (masked), the journal, `current`, `deployed` (+ sha), `last_good`, `previous`, `rejected`, `db_imported`, `last_poll` (+ age) and every `unit.*` file, flagged `stale: not in SERVICES` and/or `unresolved: N candidates`. Its fields can be mid-deploy inconsistent.
 
 `state/` is kept at 750 and `releases/` at 755. `repo.git` is created bare on first run, under the lock.
 
@@ -283,14 +283,19 @@ Flow for `--tick` / `--deploy` / `--force`:
 - **Candidates:** only real directories (not symlinks) whose name is a full release id; anything else in `releases/` is left alone.
 - **Removal:** for each victim, `rm -rf` the dir, then delete `refs/deployed/<id>`. A ref left with neither a dir nor protection, e.g. after a crash between those two steps, is deleted next time. Any failure aborts with the journal still at `committing`. No `/proc` guessing.
 
-**`--rollback [id]`:**
-- Check that the target dir and its `.release` exist.
-- Set `HOLD` ("manual rollback to <id>") **first**, so the next tick doesn't redeploy the bad tip.
-- Switch, restart and health-check as in step 8, then write `deployed=<id>`.
-- Warn if `db_imported` is newer than the target's sha (DB isn't rolled back).
-- `--resume` clears HOLD once a fix has landed.
+**`--rollback [id]`:** makes release `<id>` (default: `previous`) live. Any valid release works: rolling back, re-restarting the deployed one, or rolling forward onto a held new release.
+- A malformed id is a usage error (64); a missing release or no `previous` → exit 1, nothing written.
+- Set `HOLD` ("manual rollback to <id>") **first**, so the next tick doesn't redeploy the bad tip. Then journal `op=rollback phase=rolling-back old=<target> new=<from>`, where from is the release `current` points at.
+- Pin, switch, restart and health-check every unit, the same path as an automatic rollback. A failure → held (`op=rollback`, `failed=rolling-back[:<unit>]`), `deployed` unchanged.
+- Then `refs/deployed/<id>` (a WARN if git can't write it), `deployed=<id>`, and **`rejected=<from's sha>`** when from is a release with a different sha, then journal `done` and a WARN alert. Rejecting the release rolled back from stops a `--resume` before the fix from redeploying that same commit; it says nothing about the branch tip if from was older. The next commit clears it, and `--force` overrides. `last_good` and `previous` aren't touched.
+- Warn if `db_imported` is newer than the target's sha (`git merge-base --is-ancestor`; the DB isn't rolled back).
+- A crash after HOLD but before the journal record cancels the rollback (HOLD only, nothing switched): run it again.
 
-**Alerts:** POST `{"text":"[LEVEL] <host> <p>: <msg>"}` with `curl -m5 -K-` (URL on stdin). Failures are non-fatal. With no webhook, alerts go to journald only. Levels: INFO = deployed, WARN = build/fetch failure or rollback, CRIT = HOLD.
+**`--hold [reason]`:** writes HOLD with the reason (default "held by operator") masked and sanitized like a `held` record's reason, sends INFO and stamps the HOLD throttle. The journal is untouched, so an automatic `held` record keeps its evidence.
+
+**`--resume`:** clears HOLD only when one release is consistently live: `current` points at `releases/<deployed>` (both absent when nothing was ever deployed), and every configured unit's `unit.<u>` is absent or exactly `<deployed>`. Otherwise it refuses (exit 1, nothing changed) and says: make one release live with `--rollback <id>`, then `--resume`. A held first deploy therefore needs `--rollback <its id>`, or, if that release is broken, a manual cleanup (stop the units, delete `current` and `state/unit.*`). Stale `unit.*` files and a DB newer than the deployed release get a WARN each. Then, in this order: journal `done`, clear `alerted_hold_at`, remove HOLD. Not held → "not held", exit 0.
+
+**Alerts:** every alert line is masked (§4 patterns) before it reaches stderr, journald and the webhook. With `ALERT_WEBHOOK_FILE`, POST `{"text":"[LEVEL] <host> <p>: <msg>"}` with `curl -q -s -m 5 -K -` (URL on stdin, never in argv or logs). The file must hold exactly one newline-terminated `http(s)://` URL with no quotes, backslashes, spaces or control characters, else "webhook skipped". The body escapes `\`, `"` and every control byte (`\u00XX`), byte-wise. Failures are logged and non-fatal. With no webhook, alerts go to journald only. Levels: INFO = deployed or `--hold`, WARN = build/fetch failure or rollback, CRIT = HOLD. HOLD re-alerts at most hourly; the CRIT sent when a deploy holds counts as that hour's alert.
 
 **Downtime, honestly:**
 - A restart kills in-flight requests on that instance. nginx retries only idempotent requests on the other upstream, so a POST can fail.

@@ -2295,12 +2295,20 @@ t_recover_corrupt_record() {
 		assert_grep "$OUT" "${rec#*|}"
 		assert_eq "$(snapshot)" "$before" "${rec%|*}"
 	done
-	printf 'op=rollback phase=rolling-back old=%s new=%s unit=- hook=no ts=1\n' "$a" "$b" >"$APP_ROOT/state/journal"
-	before=$(snapshot)
-	run_deploy test --deploy
-	assert_rc 1
-	assert_grep "$OUT" 'recovery not implemented yet'
-	assert_eq "$(snapshot)" "$before"
+	for rec in \
+		"phase=rolling-back old=$ghost new=$b unit=- hook=no ts=1" \
+		"phase=rolling-back old=- new=$b unit=- hook=no ts=1" \
+		"phase=rolling-back old=$a new=$b unit=app@1.service hook=no ts=1" \
+		"phase=rolling-back old=$a new=$b unit=- hook=no ts=1 failed=rolling-back reason=x" \
+		"phase=rolling-back old=$a new=$b unit=- hook=yes ts=1" \
+		"phase=switching old=$a new=$b unit=- hook=no ts=1"; do
+		printf 'op=rollback %s\n' "$rec" >"$APP_ROOT/state/journal"
+		before=$(snapshot)
+		run_deploy test --deploy
+		assert_rc 1
+		assert_grep "$OUT" 'corrupt state'
+		assert_eq "$(snapshot)" "$before" "op=rollback $rec"
+	done
 }
 
 t_recover_pins_and_fails() {
@@ -2346,6 +2354,439 @@ t_recover_pins_and_fails() {
 	assert_no_file "$APP_ROOT/state/rejected"
 	assert_eq "$(state deployed)" "$a"
 	assert_noop_rerun
+}
+
+# ---------- phase g: operator modes and webhook alerts ----------
+
+# Print the sha recorded in releases/<id>/.release.
+release_sha_of() { sed -n 's/^sha=//p' "$APP_ROOT/releases/$1/.release"; }
+
+# Write a webhook file holding the fixture URL and print the conf line that points at it.
+webhook_conf() {
+	printf '%s\n' "${1:-https://hooks.example.invalid/T0/fake-token}" >"$CASE_DIR/webhook"
+	printf 'ALERT_WEBHOOK_FILE=%q' "$CASE_DIR/webhook"
+}
+
+# Print how many posted webhook bodies match <regex>.
+posted() { grep -cE -- "$1" "$STUB_STATE/alerts" 2>/dev/null || true; }
+
+# Assert --resume refuses with <regex> and changes nothing.
+assert_resume_refused() {
+	local before
+	before=$(snapshot)
+	run_deploy test --resume
+	assert_rc 1
+	assert_grep "$OUT" "resume refused: $1"
+	assert_eq "$(snapshot)" "$before" "refused resume changed state"
+}
+
+t_manual_hold_resume() {
+	write_conf
+	make_deploy
+	local a b journal
+	run_deploy test --hold
+	assert_rc 0
+	assert_eq "$(state HOLD)" "held by operator"
+	run_deploy test --resume
+	assert_rc 0
+	assert_no_file "$APP_ROOT/state/HOLD"
+	a=$(deploy_ok)
+	journal=$(state journal)
+	run_deploy test --hold 'freeze; see ticket 42'
+	assert_rc 0
+	assert_eq "$(state HOLD)" "freeze_ see ticket 42"
+	assert_eq "$(state journal)" "$journal"
+	assert_grep "$STUB_STATE/journal.log" '\[INFO\] .*held by operator: freeze_ see ticket 42'
+	origin_commit app.js v2 >/dev/null
+	rm -f "$APP_ROOT/state/last_poll"
+	run_deploy test --tick
+	assert_rc 0
+	assert_grep "$OUT" 'held: freeze_ see ticket 42'
+	assert_no_grep "$OUT" '^decide:'
+	run_deploy test --hold again
+	assert_eq "$(state HOLD)" again
+	run env FAIL_AT=tmp:alerted_hold_at "$BASH" "$CASE_DIR/deploy.sh" test --hold still
+	assert_rc 0
+	assert_eq "$(state HOLD)" still
+	die_mode() { run env DIE_AT="$1" "$BASH" "$CASE_DIR/deploy.sh" test --resume; assert_rc 137; }
+	die_mode write:journal
+	assert_grep "$APP_ROOT/state/journal" '^op=deploy phase=done '
+	assert_file "$APP_ROOT/state/HOLD"
+	run_deploy test --tick
+	assert_rc 0
+	assert_grep "$OUT" 'held:'
+	die_mode clear:HOLD
+	assert_no_file "$APP_ROOT/state/HOLD"
+	run_deploy test --resume
+	assert_rc 0
+	assert_grep "$OUT" 'not held'
+	b=$(deploy_ok)
+	[[ "$b" != "$a" ]] || fail "resume did not let the next commit deploy"
+	reset_app
+	echo 500 >"$STUB_STATE/curl_force"
+	run_deploy test --deploy
+	assert_rc 1
+	journal=$(state journal)
+	run_deploy test --hold manual
+	assert_rc 0
+	assert_eq "$(state journal)" "$journal"
+	assert_eq "$(state HOLD)" manual
+}
+
+t_manual_rollback() {
+	write_conf KEEP_RELEASES=5
+	make_deploy
+	local a b bsha c c2 rejected
+	a=$(deploy_ok)
+	bsha=$(origin_commit app.js v2)
+	b=$(deploy_ok)
+	run_deploy test --rollback bogus
+	assert_rc 64
+	run_deploy test --rollback ffffffffffff-20200101T000000-abcd
+	assert_rc 1
+	assert_grep "$OUT" 'missing or invalid'
+	assert_no_file "$APP_ROOT/state/HOLD"
+	run_deploy test --rollback
+	assert_rc 0
+	assert_eq "$(state HOLD)" "manual rollback to $a"
+	assert_eq "$(state deployed) $(live_id)" "$a $a"
+	assert_eq "$(running app@1.service) $(running app@2.service)" "$a $a"
+	assert_eq "$(state unit.app@1.service) $(state unit.app@2.service)" "$a $a"
+	assert_eq "$(state rejected)" "$bsha"
+	assert_grep "$APP_ROOT/state/journal" "^op=rollback phase=done old=$a new=$b unit=- hook=no "
+	assert_eq "$(git -C "$APP_ROOT/repo.git" rev-parse "refs/deployed/$a")" "$(release_sha_of "$a")"
+	assert_grep "$STUB_STATE/journal.log" "\[WARN\] .*manual rollback to $a"
+	run_deploy test --tick
+	assert_rc 0
+	assert_grep "$OUT" 'held: manual rollback'
+	run_deploy test --resume
+	assert_rc 0
+	rm -f "$APP_ROOT/state/last_poll"
+	run_deploy test --tick
+	assert_rc 0
+	assert_grep "$OUT" 'was rejected'
+	origin_commit app.js v3 >/dev/null
+	c=$(deploy_ok)
+	run_deploy test --rollback "$b"
+	assert_rc 0
+	assert_eq "$(state deployed) $(live_id)" "$b $b"
+	assert_eq "$(state rejected)" "$(release_sha_of "$c")"
+	run_deploy test --resume
+	assert_rc 0
+	run_deploy test --force
+	assert_rc 0
+	c2=$(state deployed)
+	assert_eq "$(release_sha_of "$c2")" "$(release_sha_of "$c")"
+	rejected=$(state rejected)
+	run_deploy test --rollback "$c"
+	assert_rc 0
+	assert_eq "$(state deployed)" "$c"
+	assert_eq "$(state rejected)" "$rejected"
+	reset_app
+	deploy_ok >/dev/null
+	run_deploy test --rollback
+	assert_rc 1
+	assert_grep "$OUT" 'no previous release'
+	assert_no_file "$APP_ROOT/state/HOLD"
+}
+
+t_manual_rollback_fail() {
+	write_conf
+	make_deploy
+	local a b
+	a=$(deploy_ok)
+	origin_commit app.js v2 >/dev/null
+	b=$(deploy_ok)
+	touch "$APP_ROOT/releases/$a/fail-restart.app@1.service"
+	run_deploy test --rollback
+	assert_rc 1
+	assert_grep "$APP_ROOT/state/journal" "^op=rollback phase=held old=$a new=$b .* failed=rolling-back:app@1\.service reason="
+	assert_file "$APP_ROOT/state/HOLD"
+	assert_eq "$(state deployed)" "$b"
+	clear_hold
+	run env DIE_AT='write:journal#2' "$BASH" "$CASE_DIR/deploy.sh" test --rollback
+	assert_rc 137
+	assert_grep "$APP_ROOT/state/journal" '^op=rollback phase=held '
+	assert_eq "$(state HOLD)" "manual rollback to $a"
+	run_deploy test --tick
+	assert_rc 0
+	assert_grep "$OUT" 'held: manual rollback'
+	assert_eq "$(state HOLD)" "manual rollback to $a"
+}
+
+t_manual_rollback_points() {
+	write_conf
+	make_deploy
+	local point a b bsha
+	for point in write:HOLD 'tmp:journal#1' 'write:unit.app@1.service#1' 'write:journal#1' switch:swapped \
+		restarted:app@1.service write:deployed write:rejected 'tmp:journal#2'; do
+		reset_app
+		a=$(deploy_ok)
+		bsha=$(origin_commit app.js "$point")
+		b=$(deploy_ok)
+		run env DIE_AT="$point" "$BASH" "$CASE_DIR/deploy.sh" test --rollback
+		[[ "$RC" == 137 ]] || fail "$point: expected a kill, got $RC: $(<"$OUT")"
+		assert_eq "$(state HOLD)" "manual rollback to $a"
+		case "$point" in
+		write:HOLD | tmp:journal#1)
+			assert_grep "$APP_ROOT/state/journal" '^op=deploy phase=done '
+			assert_eq "$(state deployed) $(live_id)" "$b $b"
+			assert_eq "$(restarts | wc -w)" 4
+			run_deploy test --deploy
+			assert_rc 0
+			assert_grep "$OUT" 'held: manual rollback'
+			assert_no_grep "$OUT" 'recover'
+			assert_eq "$(state deployed) $(live_id)" "$b $b"
+			;;
+		*)
+			assert_grep "$APP_ROOT/state/journal" "^op=rollback phase=rolling-back old=$a new=$b "
+			run_deploy test --tick
+			assert_rc 0
+			assert_grep "$OUT" "recovering interrupted rollback to $a"
+			assert_grep "$OUT" "recovered interrupted manual rollback to $a"
+			assert_eq "$(state deployed) $(live_id)" "$a $a"
+			assert_eq "$(running app@1.service) $(running app@2.service)" "$a $a"
+			assert_eq "$(state unit.app@1.service) $(state unit.app@2.service)" "$a $a"
+			assert_eq "$(state rejected)" "$bsha"
+			assert_grep "$APP_ROOT/state/journal" "^op=rollback phase=done old=$a new=$b "
+			assert_eq "$(state HOLD)" "manual rollback to $a"
+			;;
+		esac
+		assert_noop_rerun
+	done
+	reset_app
+	a=$(deploy_ok)
+	origin_commit app.js double >/dev/null
+	deploy_ok >/dev/null
+	run env DIE_AT=restarted:app@1.service "$BASH" "$CASE_DIR/deploy.sh" test --rollback
+	assert_rc 137
+	run env DIE_AT=switch:swapped "$BASH" "$CASE_DIR/deploy.sh" test --tick
+	assert_rc 137
+	run_deploy test --tick
+	assert_rc 0
+	assert_eq "$(state deployed) $(live_id)" "$a $a"
+	assert_noop_rerun
+}
+
+t_resume_validation() {
+	write_conf
+	make_deploy
+	local a d n nsha n2 point
+	a=$(deploy_ok)
+	origin_commit app.js v2 >/dev/null
+	d=$(deploy_ok)
+	write_conf 'post_switch() { exit 4; }'
+	nsha=$(origin_commit app.js v3)
+	run_deploy test --deploy
+	assert_rc 1
+	n=$(journal_new)
+	assert_resume_refused 'current'
+	run env DIE_AT=write:HOLD "$BASH" "$CASE_DIR/deploy.sh" test --rollback
+	assert_rc 137
+	assert_resume_refused 'current'
+	write_conf
+	run_deploy test --rollback
+	assert_rc 0
+	assert_eq "$(state deployed) $(live_id)" "$a $a"
+	assert_eq "$(state rejected)" "$nsha"
+	assert_grep "$APP_ROOT/state/journal" "^op=rollback phase=done old=$a new=$n "
+	run_deploy test --resume
+	assert_rc 0
+	write_conf 'post_switch() { exit 4; }'
+	origin_commit app.js v4 >/dev/null
+	run_deploy test --deploy
+	assert_rc 1
+	n2=$(journal_new)
+	write_conf
+	run_deploy test --rollback "$n2"
+	assert_rc 0
+	assert_eq "$(state deployed) $(live_id)" "$n2 $n2"
+	assert_eq "$(state unit.app@1.service) $(state unit.app@2.service)" "$n2 $n2"
+	run_deploy test --resume
+	assert_rc 0
+	run_deploy test --hold x
+	echo "$n2 $a" >"$APP_ROOT/state/unit.app@2.service"
+	assert_resume_refused 'state/unit\.app@2\.service'
+	echo "$n2" >"$APP_ROOT/state/unit.app@2.service"
+	echo "$a" >"$APP_ROOT/state/unit.ghost.service"
+	run_deploy test --resume
+	assert_rc 0
+	assert_grep "$OUT" 'WARN state/unit\.ghost\.service is stale'
+	assert_no_file "$APP_ROOT/state/HOLD"
+
+	run env DIE_AT=switch:swapped "$BASH" "$CASE_DIR/deploy.sh" test --rollback "$d"
+	assert_rc 137
+	run_deploy test --resume
+	assert_rc 0
+	assert_grep "$OUT" "recovered interrupted manual rollback to $d"
+	assert_eq "$(state HOLD)" "manual rollback to $d"
+	run_deploy test --resume
+	assert_rc 0
+	assert_no_file "$APP_ROOT/state/HOLD"
+
+	for point in switch:swapped restart:app@1.service importing; do
+		reset_app
+		if [[ "$point" == importing ]]; then
+			write_conf 'post_switch() { exit 4; }'
+			run_deploy test --deploy
+			assert_rc 1
+			write_conf
+		else
+			die_at "$point"
+			run_deploy test --deploy
+			assert_rc 1
+		fi
+		assert_grep "$APP_ROOT/state/journal" '^op=deploy phase=held old=- '
+		assert_resume_refused .
+	done
+}
+
+t_db_newer_warning() {
+	write_conf
+	make_deploy
+	local a bsha
+	a=$(deploy_ok)
+	bsha=$(origin_commit app.js v2)
+	deploy_ok >/dev/null
+	echo "$bsha" >"$APP_ROOT/state/db_imported"
+	run_deploy test --rollback
+	assert_rc 0
+	assert_grep "$OUT" "WARN the DB was imported at ${bsha:0:12}"
+	run_deploy test --resume
+	assert_rc 0
+	assert_grep "$OUT" "WARN the DB was imported at ${bsha:0:12}"
+	release_sha_of "$a" >"$APP_ROOT/state/db_imported"
+	run_deploy test --rollback "$a"
+	assert_rc 0
+	assert_no_grep "$OUT" 'DB was imported'
+}
+
+t_status_full() {
+	write_conf
+	make_deploy
+	local a b before
+	a=$(deploy_ok)
+	origin_commit app.js v2 >/dev/null
+	b=$(deploy_ok)
+	touch "$APP_ROOT/releases/$b/fail-restart.app@1.service"
+	origin_commit health.app@1.service 500 >/dev/null
+	run_deploy test --deploy
+	assert_rc 1
+	assert_held 'rolling-back:app@1\.service'
+	echo "$a" >"$APP_ROOT/state/unit.ghost.service"
+	touch "$APP_ROOT/state/step.x"
+	hold_lock
+	before=$(find "$APP_ROOT" -printf '%p %s %m %T@\n' | sort)
+	run_deploy test --status
+	assert_rc 0
+	assert_eq "$(find "$APP_ROOT" -printf '%p %s %m %T@\n' | sort)" "$before" "status changed files"
+	release_lock
+	assert_grep "$OUT" '^held: rollback to .* failed'
+	assert_grep "$OUT" '^journal: op=deploy phase=held '
+	assert_grep "$OUT" "^current: $b$"
+	assert_grep "$OUT" "^deployed: $b \([0-9a-f]{12}\)$"
+	assert_grep "$OUT" "^last_good: $b$"
+	assert_grep "$OUT" "^previous: $a$"
+	assert_grep "$OUT" '^rejected: -$'
+	assert_grep "$OUT" '^last_poll: [0-9]+'
+	assert_grep "$OUT" '^unit app@1\.service: .* \(unresolved: [0-9]+ candidates\)$'
+	assert_grep "$OUT" "^unit ghost\.service: $a \(stale: not in SERVICES\)$"
+	echo garbage >"$APP_ROOT/state/deployed"
+	chmod 000 "$APP_ROOT/state/last_good"
+	ln -sfn "$CASE_DIR/nonexistent" "$APP_ROOT/state/previous"
+	run_deploy test --status
+	assert_rc 0
+	assert_grep "$OUT" '^deployed: invalid$'
+	assert_grep "$OUT" '^last_good: unreadable$'
+	assert_grep "$OUT" '^previous: unreadable$'
+	chmod 644 "$APP_ROOT/state/last_good"
+}
+
+t_webhook_alerts() {
+	local url=https://hooks.example.invalid/T0/fake-token host='' expect='' i hex c e id content f
+	write_conf "$(webhook_conf "$url")"
+	make_deploy
+	for i in {1..31} 127; do
+		printf -v hex '%02x' "$i"
+		printf -v c '%b' "\\x$hex"
+		printf -v e '\\u%04x' "$i"
+		host+=$c expect+=$e
+	done
+	host+='"\é' expect+='\"\\é'
+	run env HOSTNAME="$host" "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+	assert_rc 0
+	id=$(state deployed)
+	grep -Fxq -- "{\"text\":\"[INFO] $expect test: deployed $id ($(release_sha_of "$id" | cut -c1-12))\"}" "$STUB_STATE/alerts" ||
+		fail "posted body mismatch: $(cat -A "$STUB_STATE/alerts")"
+	assert_eq "$(<"$STUB_STATE/alert_url")" "$url"
+	for f in "$STUB_LOG" "$OUT" "$STUB_STATE/journal.log"; do assert_no_grep "$f" 'fake-token'; done
+
+	: >"$CASE_DIR/all.out"
+	run_deploy test --hold 'password=hunter2'
+	assert_rc 0
+	assert_eq "$(state HOLD)" 'password=___'
+	cat "$OUT" >>"$CASE_DIR/all.out"
+	run_deploy test --tick
+	assert_grep "$OUT" 'alert suppressed'
+	cat "$OUT" >>"$CASE_DIR/all.out"
+	echo "$(($(date +%s) - 3601))" >"$APP_ROOT/state/alerted_hold_at"
+	run_deploy test --tick
+	cat "$OUT" >>"$CASE_DIR/all.out"
+	# HOLD stores the sanitized reason; alerts mask again on the way out, so logs and posts show ***.
+	assert_eq "$(posted '\[CRIT\] .*held: password=\*\*\*')" 1
+	assert_grep "$CASE_DIR/all.out" 'password=\*\*\*'
+	for f in "$CASE_DIR/all.out" "$STUB_STATE/journal.log" "$STUB_STATE/alerts" "$STUB_LOG"; do
+		assert_no_grep "$f" 'hunter2'
+		assert_no_grep "$f" 'fake-token'
+	done
+
+	for content in 'ftp://hooks.example.invalid/x' $'https://a.invalid/x\nhttps://b.invalid/y' 'https://a.invalid/x"y'; do
+		printf '%s\n' "$content" >"$CASE_DIR/webhook"
+		rm -f "$STUB_STATE/alerts"
+		run_deploy test --hold x
+		assert_rc 0
+		assert_grep "$OUT" 'webhook skipped'
+		assert_no_file "$STUB_STATE/alerts"
+	done
+	printf '%s\n' "$url" >"$CASE_DIR/webhook"
+	echo 7 >"$STUB_STATE/curl_alert.seq"
+	run_deploy test --hold y
+	assert_rc 0
+	assert_grep "$OUT" 'webhook delivery failed \(rc 7\)'
+}
+
+t_hold_realert() {
+	write_conf "$(webhook_conf)"
+	make_deploy
+	echo 500 >"$STUB_STATE/curl_force"
+	run_deploy test --deploy
+	assert_rc 1
+	assert_eq "$(posted '\[CRIT\]')" 1
+	for _ in 1 2; do
+		run_deploy test --tick
+		assert_rc 0
+		assert_grep "$OUT" 'alert suppressed'
+	done
+	assert_eq "$(posted '\[CRIT\]')" 1
+	echo "$(($(date +%s) - 3601))" >"$APP_ROOT/state/alerted_hold_at"
+	run_deploy test --tick
+	assert_rc 0
+	assert_eq "$(posted '\[CRIT\]')" 2
+	tail -n 1 "$STUB_STATE/alerts" | grep -q 'held: first deploy' || fail "re-alert body: $(tail -n 1 "$STUB_STATE/alerts")"
+}
+
+t_hook_masks_secrets() {
+	write_conf "$(webhook_conf)" 'post_switch() { echo "password=hunter2 token: abc123 https://u:p@h.invalid/x"; exit 1; }'
+	make_deploy
+	local f
+	run_deploy test --deploy
+	assert_rc 1
+	assert_held importing
+	assert_grep "$OUT" 'password=\*\*\*'
+	assert_eq "$(posted '\[CRIT\]')" 1
+	for f in "$OUT" "$STUB_STATE/journal.log" "$STUB_STATE/alerts" "$STUB_LOG"; do
+		assert_no_grep "$f" 'hunter2|abc123|u:p@'
+	done
 }
 
 # ---------- runner ----------
