@@ -747,10 +747,12 @@ t_rejected() {
 	assert_grep "$OUT" "^decide: skip \(${second:0:12} was rejected\)"
 	run_deploy test --force
 	assert_grep "$OUT" "^decide: deploy ${second:0:12} \(forced\)"
+	local third
+	third=$(origin_commit app.js v3)
 	echo garbage >"$APP_ROOT/state/rejected"
 	run_deploy test --deploy
 	assert_grep "$OUT" 'WARN ignoring invalid state/rejected'
-	assert_grep "$OUT" "^decide: deploy ${second:0:12}"
+	assert_grep "$OUT" "^decide: deploy ${third:0:12}"
 }
 
 t_force_live_sha() {
@@ -1002,8 +1004,7 @@ t_build_ok() {
 	local tip id
 	tip=$(origin_tip)
 	run_deploy test --deploy
-	assert_rc 1
-	assert_grep "$OUT" 'switch not implemented'
+	assert_rc 0
 	id=$(the_release)
 	[[ "$id" =~ ^${tip:0:12}-[0-9]{8}T[0-9]{6}-[0-9a-f]{4}$ ]] || fail "bad release id $id"
 	assert_grep "$OUT" "^built $id$"
@@ -1013,7 +1014,7 @@ t_build_ok() {
 		"$(printf 'sha=%s\nid=%s\nbuilt_at=%sZ' "$tip" "$id" "$(cut -d- -f2 <<<"$id")")"
 	assert_eq "$(staging_dirs)" ""
 	assert_grep "$APP_ROOT/state/journal" ' phase=done '
-	assert_no_file "$APP_ROOT/state/deployed"
+	assert_eq "$(<"$APP_ROOT/state/deployed")" "$id"
 }
 
 t_build_journal() {
@@ -1022,7 +1023,7 @@ t_build_journal() {
 	run_deploy test --deploy
 	local id
 	id=$(the_release)
-	assert_grep "$CASE_DIR/journal.during" "^op=deploy phase=building old=- new=$id unit=- ts=[0-9]+$"
+	assert_grep "$CASE_DIR/journal.during" "^op=deploy phase=building old=- new=$id unit=- hook=no ts=[0-9]+$"
 }
 
 t_build_failure() {
@@ -1064,7 +1065,7 @@ t_build_default_npm() {
 	write_conf 'APP_SUBDIR=packages/backend' 'unset -f build'
 	make_deploy
 	run_deploy test --deploy
-	assert_grep "$OUT" 'switch not implemented'
+	assert_grep "$OUT" '^built '
 	assert_eq "$(grep '^npm ' "$STUB_LOG")" "$(printf 'npm ci\nnpm run build --if-present')"
 	assert_grep "$STUB_STATE/npm.cwd" '/releases/\.staging-[^/]+/packages/backend$'
 }
@@ -1208,14 +1209,14 @@ t_corrupt_journal() {
 	make_deploy
 	mkdir -p "$APP_ROOT/state" "$APP_ROOT/releases/aaaaaaaaaaaa-20260101T000000-abcd"
 	local line
-	for line in garbage 'op=deploy phase=building old=- new=../../x unit=- ts=1' \
-		'op=deploy phase=building old=- new=- unit=- ts=1'; do
+	for line in garbage 'op=deploy phase=building old=- new=../../x unit=- hook=no ts=1' \
+		'op=deploy phase=building old=- new=- unit=- hook=no ts=1'; do
 		printf '%s\n' "$line" >"$APP_ROOT/state/journal"
 		run_deploy test --deploy
 		assert_rc 1
 		assert_grep "$OUT" 'corrupt state: journal'
 	done
-	printf 'op=deploy phase=building old=- new=aaaaaaaaaaaa-20260101T000000-abcd unit=- ts=1\n' >"$APP_ROOT/state/journal"
+	printf 'op=deploy phase=building old=- new=aaaaaaaaaaaa-20260101T000000-abcd unit=- hook=no ts=1\n' >"$APP_ROOT/state/journal"
 	echo garbage >"$APP_ROOT/state/deployed"
 	run_deploy test --deploy
 	assert_rc 1
@@ -1410,9 +1411,8 @@ t_dotrelease_never_followed() {
 	git -C "$ORIGIN" rm -q .release
 	git -C "$ORIGIN" commit -q -m no-release-link
 	write_conf 'build() { mkdir .release; }'
-	rm -rf "$APP_ROOT/releases/$id"
 	run_deploy test --deploy
-	id=$(the_release)
+	id=$(<"$APP_ROOT/state/deployed")
 	[[ -f "$APP_ROOT/releases/$id/.release" ]] || fail ".release is not a regular file"
 }
 
@@ -1431,6 +1431,621 @@ t_short_builds_repeated() {
 		run_deploy test --force
 		assert_grep "$OUT" '^built '
 		assert_no_grep "$OUT" 'left processes'
+	done
+}
+
+# ---------- phase e helpers ----------
+
+# Print state/<name>, or nothing if absent.
+state() { cat "$APP_ROOT/state/$1" 2>/dev/null || true; }
+
+# Print the release id that current points at.
+live_id() { basename "$(readlink "$APP_ROOT/current")"; }
+
+# Print the units restarted so far (systemctl stub log), space-separated, in order.
+restarts() { grep '^systemctl restart ' "$STUB_LOG" | cut -d' ' -f3 | paste -sd' ' -; }
+
+# Print the release id unit <u> runs, per the systemctl stub.
+running() { basename "$(cat "$STUB_STATE/running.$1")"; }
+
+# Run --deploy, fail unless it succeeded, print the deployed id.
+deploy_ok() {
+	run_deploy test --deploy
+	[[ "$RC" == 0 ]] || fail "deploy failed (rc $RC): $(<"$OUT")"
+	state deployed
+}
+
+# Drop all deploy state and stub records, keeping origin and the conf.
+reset_app() {
+	rm -rf "$APP_ROOT/state" "$APP_ROOT/releases" "$APP_ROOT/current" "$APP_ROOT/current.tmp" "$APP_ROOT/repo.git"
+	rm -f "$STUB_STATE"/running.* "$STUB_STATE"/*.seq "$STUB_STATE/curl_force"
+	: >"$STUB_LOG"
+}
+
+# Clear a hold by hand (stands in for --resume until phase g).
+clear_hold() {
+	rm -f "$APP_ROOT/state/HOLD"
+	printf 'op=deploy phase=done old=- new=- unit=- hook=no ts=1\n' >"$APP_ROOT/state/journal"
+}
+
+# Assert a held journal record whose failed= matches <regex>, plus a HOLD file.
+assert_held() {
+	assert_grep "$APP_ROOT/state/journal" "^op=deploy phase=held .* failed=$1 reason="
+	assert_file "$APP_ROOT/state/HOLD"
+}
+
+# Assert the next --deploy refuses to act on an interrupted operation (phase f recovers it).
+assert_blocked() {
+	run_deploy test --deploy
+	if [[ "$RC" != 1 ]] || ! grep -q 'recovery not implemented yet' "$OUT"; then
+		fail "$1: expected a blocked run: $(<"$OUT")"
+	fi
+	assert_no_grep "$OUT" '^decide:'
+}
+
+# ---------- phase e: switch, restart, rollback, commit, prune ----------
+
+t_first_deploy_ok() {
+	write_conf
+	make_deploy
+	local tip id
+	tip=$(origin_tip)
+	id=$(deploy_ok)
+	assert_eq "$(readlink "$APP_ROOT/current")" "$APP_ROOT/releases/$id"
+	assert_eq "$(state last_good)" "$id"
+	assert_no_file "$APP_ROOT/state/previous"
+	assert_eq "$(state unit.app@1.service) $(state unit.app@2.service)" "$id $id"
+	assert_eq "$(grep '^sudo ' "$STUB_LOG")" \
+		"$(printf 'sudo -n systemctl restart app@1.service\nsudo -n systemctl restart app@2.service')"
+	assert_eq "$(running app@1.service) $(running app@2.service)" "$id $id"
+	assert_eq "$(git -C "$APP_ROOT/repo.git" rev-parse "refs/deployed/$id")" "$tip"
+	assert_grep "$APP_ROOT/state/journal" ' phase=done '
+	assert_grep "$STUB_STATE/journal.log" "\[INFO\] .* test: deployed $id"
+	assert_grep "$STUB_LOG" '^curl -q -s -o /dev/null --noproxy \* -w %\{http_code\} -m [0-9]+ http://stub/app@1\.service$'
+	run_deploy test --deploy
+	assert_rc 0
+	assert_grep "$OUT" 'up to date'
+}
+
+t_first_deploy_health_fail() {
+	write_conf
+	make_deploy
+	echo 500 >"$STUB_STATE/curl_force"
+	run_deploy test --deploy
+	assert_rc 1
+	assert_held 'restarting:app@1\.service'
+	assert_grep "$APP_ROOT/state/journal" ' old=- .* hook=no .*reason=first deploy'
+	assert_grep "$STUB_STATE/journal.log" '\[CRIT\]'
+	assert_eq "$(restarts)" app@1.service
+	assert_eq "$(live_id)" "$(the_release)"
+	assert_no_file "$APP_ROOT/state/deployed"
+	rm "$STUB_STATE/curl_force"
+	run_deploy test --deploy
+	assert_rc 0
+	assert_grep "$OUT" 'held:'
+	assert_eq "$(restarts)" app@1.service
+}
+
+t_second_deploy_ok() {
+	write_conf
+	make_deploy
+	local a b
+	a=$(deploy_ok)
+	origin_commit app.js v2 >/dev/null
+	printf '%040d\n' 0 >"$APP_ROOT/state/rejected"
+	b=$(deploy_ok)
+	[[ "$a" != "$b" ]] || fail "second deploy reused the id"
+	assert_eq "$(state previous)" "$a"
+	assert_eq "$(state last_good)" "$b"
+	assert_no_file "$APP_ROOT/state/rejected"
+	assert_eq "$(restarts)" "app@1.service app@2.service app@1.service app@2.service"
+}
+
+t_watch_paths_full() {
+	write_conf WATCH_PATHS=src
+	make_deploy
+	origin_commit src/a.js 1 >/dev/null
+	local a b
+	a=$(deploy_ok)
+	origin_commit docs/x.md 1 >/dev/null
+	run_deploy test --deploy
+	assert_rc 0
+	assert_grep "$OUT" 'no changes under WATCH_PATHS'
+	assert_eq "$(state deployed)" "$a"
+	assert_eq "$(restarts)" "app@1.service app@2.service"
+	origin_commit src/b.js 1 >/dev/null
+	b=$(deploy_ok)
+	[[ "$b" != "$a" ]] || fail "related change was not deployed"
+}
+
+t_health_fail_rollback() {
+	write_conf
+	make_deploy
+	local a bad
+	a=$(deploy_ok)
+	bad=$(origin_commit health.app@2.service 500)
+	run_deploy test --deploy
+	assert_rc 1
+	assert_grep "$OUT" 'rolled back'
+	assert_eq "$(restarts)" "app@1.service app@2.service app@1.service app@2.service app@1.service app@2.service"
+	assert_eq "$(live_id)" "$a"
+	assert_eq "$(running app@1.service) $(running app@2.service)" "$a $a"
+	assert_eq "$(state unit.app@1.service) $(state unit.app@2.service)" "$a $a"
+	assert_eq "$(state rejected)" "$bad"
+	assert_eq "$(state deployed)" "$a"
+	assert_grep "$APP_ROOT/state/journal" ' phase=done '
+	assert_grep "$STUB_STATE/journal.log" '\[WARN\] .*rolled back'
+	assert_eq "$(release_dirs | wc -l)" 2
+	run_deploy test --deploy
+	assert_rc 0
+	assert_grep "$OUT" 'was rejected'
+	assert_eq "$(restarts | wc -w)" 6
+	git -C "$ORIGIN" rm -q health.app@2.service
+	origin_commit_all fixed >/dev/null
+	[[ "$(deploy_ok)" != "$a" ]] || fail "fixed commit not deployed"
+}
+
+t_restart_fail_rollback() {
+	write_conf
+	make_deploy
+	local a bad
+	a=$(deploy_ok)
+	bad=$(origin_commit fail-restart.app@1.service 1)
+	run_deploy test --deploy
+	assert_rc 1
+	assert_grep "$OUT" 'rolled back'
+	assert_eq "$(live_id)" "$a"
+	assert_eq "$(state rejected)" "$bad"
+	git -C "$ORIGIN" rm -q fail-restart.app@1.service
+	bad=$(origin_commit_all effect-but-failed)
+	printf 'F\n' >"$STUB_STATE/systemctl.seq"
+	run_deploy test --deploy
+	assert_rc 1
+	assert_grep "$OUT" 'rolled back'
+	assert_eq "$(running app@1.service)" "$a"
+	assert_eq "$(state rejected)" "$bad"
+	release_dirs | grep -q "^${bad:0:12}-" || fail "failed release was pruned"
+}
+
+t_rollback_fail_holds() {
+	write_conf
+	make_deploy
+	local a
+	a=$(deploy_ok)
+	touch "$APP_ROOT/releases/$a/fail-restart.app@1.service"
+	origin_commit health.app@1.service 500 >/dev/null
+	run_deploy test --deploy
+	assert_rc 1
+	assert_held 'rolling-back:app@1\.service'
+	assert_no_file "$APP_ROOT/state/rejected"
+	assert_eq "$(live_id)" "$a"
+	assert_grep "$STUB_STATE/journal.log" '\[CRIT\]'
+	run_deploy test --tick
+	assert_rc 0
+	assert_grep "$OUT" 'held:'
+}
+
+t_force_live_sha_full() {
+	write_conf
+	make_deploy
+	tree_sum() { (cd "$APP_ROOT/releases/$1" && find . -type f -exec sha256sum {} + | sort | sha256sum); }
+	local a b before
+	a=$(deploy_ok)
+	before=$(tree_sum "$a")
+	run_deploy test --force
+	assert_rc 0
+	b=$(state deployed)
+	[[ "$b" != "$a" && "${b:0:12}" == "${a:0:12}" ]] || fail "--force did not build a new id of the same sha"
+	assert_eq "$(state previous)" "$a"
+	assert_eq "$(tree_sum "$a")" "$before"
+}
+
+t_force_push_refs() {
+	write_conf
+	make_deploy
+	local old a new
+	old=$(origin_commit app.js v1)
+	a=$(deploy_ok)
+	new=$(origin_rewrite app.js v1-rewritten)
+	[[ "$(deploy_ok)" == "${new:0:12}"-* ]] || fail "rewritten tip not deployed"
+	assert_eq "$(git -C "$APP_ROOT/repo.git" rev-parse "refs/deployed/$a")" "$old"
+	git -C "$APP_ROOT/repo.git" cat-file -e "$old^{commit}" || fail "old commit unreachable"
+}
+
+t_prune() {
+	write_conf KEEP_RELEASES=2
+	make_deploy
+	local ids=() i repo="$APP_ROOT/repo.git"
+	ids+=("$(deploy_ok)")
+	for i in 1 2 3 4; do
+		sleep 1
+		origin_commit app.js "v$i" >/dev/null
+		ids+=("$(deploy_ok)")
+	done
+	# KEEP_RELEASES=2 newest; they are also deployed/last_good and previous
+	assert_eq "$(release_dirs)" "$(printf '%s\n' "${ids[3]}" "${ids[4]}" | sort)"
+	for i in 0 1 2; do
+		if git -C "$repo" rev-parse --verify --quiet "refs/deployed/${ids[$i]}" >/dev/null; then
+			fail "ref of pruned ${ids[$i]} kept"
+		fi
+	done
+	# a stale unit file protects its ids even when the dir is gone; an unprotected orphan ref is removed
+	echo "${ids[3]}" >"$APP_ROOT/state/unit.old-app.service"
+	rm -rf "${APP_ROOT:?}/releases/${ids[3]}"
+	git -C "$repo" update-ref refs/deployed/bbbbbbbbbbbb-20200101T000000-abcd "$(origin_tip)"
+	sleep 1
+	origin_commit app.js v5 >/dev/null
+	deploy_ok >/dev/null
+	git -C "$repo" rev-parse --verify --quiet "refs/deployed/${ids[3]}" >/dev/null || fail "protected ref removed"
+	if git -C "$repo" rev-parse --verify --quiet refs/deployed/bbbbbbbbbbbb-20200101T000000-abcd >/dev/null; then
+		fail "unprotected orphan ref kept"
+	fi
+	local before
+	before=$(release_dirs)
+	echo garbage >"$APP_ROOT/state/unit.bad.service"
+	origin_commit app.js v6 >/dev/null
+	run_deploy test --deploy
+	assert_rc 1
+	assert_grep "$OUT" 'corrupt state'
+	for i in $before; do assert_file "$APP_ROOT/releases/$i"; done
+}
+
+t_post_switch_ok() {
+	write_conf 'post_switch() { cp "$STATE_DIR/journal" "$APP_ROOT/../hook.journal"; pwd > "$APP_ROOT/../hook.pwd"; echo "$RELEASE_DIR" > "$APP_ROOT/../hook.rel"; }'
+	make_deploy
+	local id
+	id=$(deploy_ok)
+	assert_grep "$CASE_DIR/hook.journal" "^op=deploy phase=importing old=- new=$id unit=- hook=no ts="
+	assert_eq "$(<"$CASE_DIR/hook.pwd")" "$APP_ROOT/releases/$id"
+	assert_eq "$(<"$CASE_DIR/hook.rel")" "$APP_ROOT/releases/$id"
+	assert_grep "$APP_ROOT/state/journal" ' phase=done '
+}
+
+t_post_switch_fail_holds() {
+	write_conf
+	make_deploy
+	local a
+	a=$(deploy_ok)
+	write_conf 'post_switch() { exit 4; }'
+	origin_commit app.js v2 >/dev/null
+	run_deploy test --deploy
+	assert_rc 1
+	assert_held importing
+	assert_grep "$APP_ROOT/state/journal" ' hook=no '
+	[[ "$(live_id)" != "$a" ]] || fail "link should stay on the new release"
+	assert_eq "$(restarts | wc -w)" 2
+	assert_eq "$(state deployed)" "$a"
+	assert_grep "$STUB_STATE/journal.log" '\[CRIT\]'
+}
+
+t_health_fail_after_hook_holds() {
+	write_conf
+	make_deploy
+	local a
+	a=$(deploy_ok)
+	write_conf 'post_switch() { true; }'
+	origin_commit health.app@1.service 500 >/dev/null
+	run_deploy test --deploy
+	assert_rc 1
+	assert_held 'restarting:app@1\.service'
+	assert_grep "$APP_ROOT/state/journal" ' hook=yes '
+	[[ "$(live_id)" != "$a" ]] || fail "link should stay on the new release"
+	assert_eq "$(restarts | wc -w)" 3
+	assert_eq "$(state deployed)" "$a"
+	assert_no_file "$APP_ROOT/state/rejected"
+}
+
+t_current_not_symlink() {
+	write_conf
+	make_deploy
+	mkdir -p "$APP_ROOT/current"
+	echo keep >"$APP_ROOT/current/x"
+	run_deploy test --deploy
+	assert_rc 1
+	assert_grep "$OUT" 'not a symlink'
+	assert_eq "$(restarts)" ""
+	assert_eq "$(<"$APP_ROOT/current/x")" keep
+	assert_eq "$(release_dirs)" ""
+}
+
+t_health_checks() {
+	write_conf 'SERVICES="app@1.service|http://stub/app@1.service|any"'
+	make_deploy
+	new_commit() { origin_commit app.js "$1" >/dev/null; }
+	expect_rollback() {
+		run_deploy test --deploy
+		if [[ "$RC" != 1 ]] || ! grep -q 'rolled back' "$OUT"; then fail "$1: expected a rollback: $(<"$OUT")"; fi
+	}
+	deploy_ok >/dev/null
+	new_commit a
+	echo 503 >"$STUB_STATE/curl.seq"
+	deploy_ok >/dev/null
+	new_commit b
+	printf '000\n000\n' >"$STUB_STATE/curl.seq"
+	expect_rollback "any + connection refused"
+	new_commit c
+	printf 'T\nT\n' >"$STUB_STATE/curl.seq"
+	expect_rollback "any + timeout"
+	new_commit d
+	printf 'abc\nabc\n' >"$STUB_STATE/curl.seq"
+	expect_rollback "malformed code"
+	write_conf 'SERVICES="app@1.service|http://stub/app@1.service|2xx"'
+	new_commit e
+	printf '301\n301\n' >"$STUB_STATE/curl.seq"
+	expect_rollback "2xx + redirect"
+	write_conf 'SERVICES="app@1.service|http://stub/app@1.service|2xx"' HEALTH_TIMEOUT=5
+	new_commit f
+	printf '500\n500\n200\n' >"$STUB_STATE/curl.seq"
+	local before
+	before=$(grep -c '^curl ' "$STUB_LOG")
+	deploy_ok >/dev/null
+	assert_eq "$(($(grep -c '^curl ' "$STUB_LOG") - before))" 3
+	new_commit g
+	: >"$STUB_LOG"
+	run env http_proxy=http://proxy.invalid HTTPS_PROXY=http://proxy.invalid "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+	assert_rc 0
+	assert_grep "$STUB_LOG" '^curl -q .*--noproxy \*'
+}
+
+t_held_reconcile() {
+	write_conf
+	make_deploy
+	echo 500 >"$STUB_STATE/curl_force"
+	run_deploy test --deploy
+	assert_rc 1
+	local reason
+	reason=$(sed -n 's/.* reason=//p' "$APP_ROOT/state/journal")
+	[[ -n "$reason" ]] || fail "held record has no reason"
+	rm "$APP_ROOT/state/HOLD" "$STUB_STATE/curl_force"
+	for _ in 1 2; do
+		run_deploy test --deploy
+		assert_rc 0
+		assert_grep "$OUT" 'held:'
+		assert_eq "$(state HOLD)" "$reason"
+		assert_eq "$(restarts)" app@1.service
+	done
+}
+
+t_held_fault_points() {
+	write_conf
+	make_deploy
+	local point reason
+	for point in 'write:journal#4' tmp:HOLD write:HOLD; do
+		reset_app
+		echo 500 >"$STUB_STATE/curl_force"
+		run env DIE_AT="$point" "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+		[[ "$RC" == 137 ]] || fail "$point: expected a kill, got $RC: $(<"$OUT")"
+		rm "$STUB_STATE/curl_force"
+		reason=$(sed -n 's/.* reason=//p' "$APP_ROOT/state/journal")
+		for _ in 1 2; do
+			run_deploy test --deploy
+			assert_rc 0
+			assert_grep "$OUT" 'held:'
+			assert_eq "$(state HOLD)" "$reason"
+		done
+	done
+	reset_app
+	echo 500 >"$STUB_STATE/curl_force"
+	run env DIE_AT='tmp:journal#4' "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+	assert_rc 137
+	assert_grep "$APP_ROOT/state/journal" ' phase=restarting:app@1\.service '
+	assert_blocked "held record not yet durable"
+}
+
+t_unit_names() {
+	local long80 long81 id reason
+	long80="$(printf 'a%.0s' {1..72}).service"
+	long81="b$long80"
+	make_deploy
+	assert_conf_refused SERVICES "SERVICES=\"$long81|http://stub/$long81\""
+	assert_conf_refused SERVICES 'SERVICES="-x.service|http://stub/x"'
+	write_conf "SERVICES=\"$long80|http://stub/$long80\""
+	id=$(deploy_ok)
+	assert_eq "$(state "unit.$long80")" "$id"
+	reason=$(printf 'r%.0s' {1..200})
+	printf 'op=deploy phase=held old=%s new=%s unit=%s hook=yes ts=1 failed=rolling-back:%s reason=%s\n' \
+		"$id" "$id" "$long80" "$long80" "$reason" >"$APP_ROOT/state/journal"
+	rm -f "$APP_ROOT/state/HOLD"
+	run_deploy test --deploy
+	assert_rc 0
+	assert_grep "$OUT" 'held:'
+	assert_eq "$(state HOLD)" "$reason"
+}
+
+t_unit_pinning() {
+	write_conf KEEP_RELEASES=1
+	make_deploy
+	local a b c
+	a=$(deploy_ok)
+	write_conf KEEP_RELEASES=1 'post_switch() { exit 4; }'
+	origin_commit app.js v2 >/dev/null
+	run_deploy test --deploy
+	assert_rc 1
+	assert_held importing
+	b=$(journal_new)
+	assert_eq "$(state unit.app@2.service)" "$b $a"
+	systemctl restart app@2.service
+	assert_eq "$(running app@2.service)" "$b"
+	write_conf KEEP_RELEASES=1 'SERVICES="app@1.service|http://stub/app@1.service"'
+	clear_hold
+	sleep 1
+	origin_commit app.js v3 >/dev/null
+	c=$(deploy_ok)
+	sleep 1
+	origin_commit app.js v4 >/dev/null
+	deploy_ok >/dev/null
+	assert_file "$APP_ROOT/releases/$a"
+	assert_file "$APP_ROOT/releases/$b"
+	systemctl stop app@2.service
+	systemctl disable app@2.service
+	rm "$APP_ROOT/state/unit.app@2.service"
+	sleep 1
+	origin_commit app.js v5 >/dev/null
+	deploy_ok >/dev/null
+	assert_no_file "$APP_ROOT/releases/$a"
+	assert_no_file "$APP_ROOT/releases/$b"
+	assert_no_file "$APP_ROOT/releases/$c"
+}
+
+t_unit_union_overflow() {
+	write_conf
+	make_deploy
+	local a i ids=()
+	a=$(deploy_ok)
+	for i in 1 2 3 4 5 6 7 8; do ids+=("$(printf '%012x' "$i")-20200101T00000$i-abcd"); done
+	printf '%s\n' "${ids[*]}" >"$APP_ROOT/state/unit.ghost.service"
+	origin_commit app.js v2 >/dev/null
+	run_deploy test --deploy
+	assert_rc 1
+	assert_held switching
+	assert_grep "$APP_ROOT/state/journal" 'reason=.*too many unresolved'
+	assert_eq "$(live_id)" "$a"
+	assert_eq "$(restarts | wc -w)" 2
+}
+
+t_unit_two_uncertain() {
+	write_conf 'SERVICES="app@1.service|http://stub/app@1.service"'
+	make_deploy
+	local a b c id pins
+	a=$(deploy_ok)
+	origin_commit app.js v2 >/dev/null
+	printf '1\n1\n' >"$STUB_STATE/systemctl.seq"
+	run_deploy test --deploy
+	assert_rc 1
+	assert_held 'rolling-back:app@1\.service'
+	b=$(journal_new)
+	clear_hold
+	origin_commit app.js v3 >/dev/null
+	printf '1\n1\n' >"$STUB_STATE/systemctl.seq"
+	run_deploy test --deploy
+	assert_rc 1
+	c=$(journal_new)
+	pins=" $(state unit.app@1.service) "
+	for id in "$a" "$b" "$c"; do [[ "$pins" == *" $id "* ]] || fail "$id not pinned: [$pins]"; done
+	write_conf KEEP_RELEASES=1 'SERVICES="app@2.service|http://stub/app@2.service"'
+	clear_hold
+	sleep 1
+	origin_commit app.js v4 >/dev/null
+	deploy_ok >/dev/null
+	sleep 1
+	origin_commit app.js v5 >/dev/null
+	deploy_ok >/dev/null
+	for id in "$a" "$b" "$c"; do assert_file "$APP_ROOT/releases/$id"; done
+	systemctl stop app@1.service
+	systemctl disable app@1.service
+	rm "$APP_ROOT/state/unit.app@1.service"
+	sleep 1
+	origin_commit app.js v6 >/dev/null
+	deploy_ok >/dev/null
+	for id in "$a" "$b" "$c"; do assert_no_file "$APP_ROOT/releases/$id"; done
+}
+
+t_unit_collapse_points() {
+	write_conf 'SERVICES="app@1.service|http://stub/app@1.service"'
+	make_deploy
+	local point a b
+	for point in 'tmp:unit.app@1.service#3' 'write:unit.app@1.service#3'; do
+		reset_app
+		a=$(deploy_ok)
+		origin_commit app.js "$point" >/dev/null
+		run env DIE_AT="$point" "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+		assert_rc 137
+		b=$(journal_new)
+		assert_grep "$APP_ROOT/state/journal" ' phase=restarting:app@1\.service '
+		case "$point" in
+		tmp:*) assert_eq "$(state unit.app@1.service)" "$b $a" ;;
+		*) assert_eq "$(state unit.app@1.service)" "$b" ;;
+		esac
+	done
+}
+
+t_journal_evidence() {
+	make_deploy
+	local spec point regex hookconf a
+	for spec in \
+		'write:journal#2|phase=switching .* hook=no |' \
+		'switch:linked|phase=switching |' \
+		'switch:swapped|phase=switching |' \
+		'switch:synced|phase=switching |' \
+		'write:journal#3|phase=importing .* hook=no |hook' \
+		'write:journal#4|phase=imported .* hook=yes |hook' \
+		'restart:app@1.service|phase=restarting:app@1\.service .*unit=app@1\.service hook=no |' \
+		'restarted:app@1.service|phase=restarting:app@1\.service |' \
+		'restart:app@2.service|phase=restarting:app@2\.service .* hook=yes |hook' \
+		'commit:ref|phase=committing |' \
+		'write:deployed|phase=committing |' \
+		'write:last_good|phase=committing |' \
+		'write:previous|phase=committing |' \
+		'clear:rejected|phase=committing |'; do
+		IFS='|' read -r point regex hookconf <<<"$spec"
+		reset_app
+		if [[ -n "$hookconf" ]]; then write_conf 'post_switch() { true; }'; else write_conf; fi
+		a=$(deploy_ok)
+		origin_commit app.js "$point" >/dev/null
+		run env DIE_AT="$point" "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+		[[ "$RC" == 137 ]] || fail "$point: expected a kill, got $RC: $(<"$OUT")"
+		grep -qE -- "$regex" "$APP_ROOT/state/journal" || fail "$point: journal [$(state journal)] !~ $regex"
+		case "$point" in
+		write:journal#2 | switch:linked) assert_eq "$(live_id)" "$a" ;;
+		switch:*) [[ "$(live_id)" != "$a" ]] || fail "$point: link not swapped" ;;
+		restart:app@1.service) assert_eq "$(restarts | wc -w)" 2 ;;
+		restarted:app@1.service) assert_eq "$(restarts | wc -w)" 3 ;;
+		esac
+		assert_blocked "$point"
+	done
+	reset_app
+	write_conf KEEP_RELEASES=1
+	deploy_ok >/dev/null
+	sleep 1
+	origin_commit app.js p1 >/dev/null
+	deploy_ok >/dev/null
+	sleep 1
+	origin_commit app.js p2 >/dev/null
+	run env DIE_AT=prune:dir "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+	assert_rc 137
+	assert_grep "$APP_ROOT/state/journal" ' phase=committing '
+	assert_blocked prune:dir
+}
+
+t_commit_write_failures() {
+	write_conf
+	make_deploy
+	local a b
+	a=$(deploy_ok)
+	origin_commit app.js v2 >/dev/null
+	run env FAIL_AT='write:unit.app@1.service#1' "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+	assert_rc 1
+	assert_grep "$APP_ROOT/state/journal" ' phase=building '
+	assert_eq "$(live_id)" "$a"
+	assert_eq "$(state deployed)" "$a"
+	b=$(deploy_ok)
+	[[ "$b" != "$a" ]] || fail "retry did not deploy"
+	origin_commit app.js v3 >/dev/null
+	run env FAIL_AT=tmp:deployed "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+	assert_rc 1
+	assert_grep "$APP_ROOT/state/journal" ' phase=committing '
+	assert_eq "$(state deployed)" "$b"
+	assert_blocked "commit write failure"
+}
+
+t_rollback_completion_points() {
+	write_conf
+	make_deploy
+	local point bad
+	for point in tmp:rejected write:rejected 'tmp:journal#6'; do
+		reset_app
+		origin_commit health.app@2.service 200 >/dev/null
+		deploy_ok >/dev/null
+		bad=$(origin_commit health.app@2.service 500)
+		run env DIE_AT="$point" "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+		[[ "$RC" == 137 ]] || fail "$point: expected a kill, got $RC: $(<"$OUT")"
+		assert_grep "$APP_ROOT/state/journal" ' phase=rolling-back '
+		if [[ "$point" == tmp:rejected ]]; then
+			assert_no_file "$APP_ROOT/state/rejected"
+		else
+			assert_eq "$(state rejected)" "$bad"
+		fi
+		assert_blocked "$point"
 	done
 }
 

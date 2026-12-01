@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
-# Stub systemctl. `restart <unit>`: exit code from systemctl.seq, else 1 if $STUB_STATE/systemctl_fail or the
-# live release has fail-restart.<unit>, else 0. On success records the release the unit now runs in running.<unit>.
+# Stub systemctl. `restart <unit>`: exit code from systemctl.seq ("F" = the restart takes effect but the client
+# reports failure), else 1 if $STUB_STATE/systemctl_fail or the live release has fail-restart.<unit>, else 0.
+# When the restart takes effect it records the release the unit now runs in running.<unit>. Other verbs: log only.
 # shellcheck source=SCRIPTDIR/_lib.sh
 source "$(dirname "$0")/_lib.sh"
 log_call "$@"
 [[ "${1:-}" == restart ]] || exit 0
 unit=$2
 release=$(readlink -f "$STUB_APP_ROOT/current" || true)
+switched=0
 if rc=$(next_seq systemctl); then
-	:
+	if [[ "$rc" == F ]]; then
+		rc=1 switched=1
+	fi
 elif [[ -e "$STUB_STATE/systemctl_fail" || -e "$release/fail-restart.$unit" ]]; then
 	rc=1
 else
 	rc=0
 fi
-if ((rc == 0)); then printf '%s\n' "$release" >"$STUB_STATE/running.$unit"; fi
+if ((rc == 0 || switched)); then printf '%s\n' "$release" >"$STUB_STATE/running.$unit"; fi
 exit "$rc"

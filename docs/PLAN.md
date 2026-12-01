@@ -110,7 +110,7 @@ The timer fires every minute. `deploy.sh --tick` returns at once unless `POLL_IN
 | `REPO` | ✓ | | `git@github.com:<org>/<repo>.git`. It goes into git's argv, so only these forms are accepted: `user@host:path`, `ssh://[user@]host[:port]/path`, or an absolute local path (`/…` or `file:///…`). That refuses passwords in the URL, query strings, `https://` and remote helpers (`ext::`). The check can't spot a token hidden in a host or path, so the operator must keep REPO free of secrets anywhere |
 | `BRANCH` | ✓ | | e.g. `dev` (staging) / `main` (production) |
 | `APP_ROOT` | ✓ | | e.g. `/srv/vm-autodeploy/myapi` |
-| `SERVICES` | ✓ | | space-separated `unit\|health_url\|expect`; expect = `2xx` (default; `unit\|url` and `unit\|url\|` both mean 2xx) or `any`. Restarted in order. Health URLs are http(s), and `user:pass@` is refused. They show up in curl argv and logs, so they must carry no credentials or tokens anywhere, query string included |
+| `SERVICES` | ✓ | | space-separated `unit\|health_url\|expect` (unit name: starts alphanumeric, `[A-Za-z0-9@._-]`, max 80 chars); expect = `2xx` (default; `unit\|url` and `unit\|url\|` both mean 2xx) or `any`. Restarted in order. Health URLs are http(s), and `user:pass@` is refused. They show up in curl argv and logs, so they must carry no credentials or tokens anywhere, query string included |
 | `NODE_BIN` | ✓ | | e.g. `/opt/node/v22.12.0/bin` |
 | `ENABLED` | | `yes` | `no` = `--tick` does nothing; manual commands still work |
 | `POLL_INTERVAL` | | `300` | seconds |
@@ -138,11 +138,23 @@ Hooks get `$RELEASE_DIR $OLD_SHA $NEW_SHA $OLD_ID $NEW_ID $STATE_DIR $APP_ROOT`.
 ## 7. State and crash safety
 
 Files in `state/`:
-- **Identity:** `deployed` (live release id), `last_good` (id), `rejected` (sha).
+- **Identity:** `deployed` (live release id), `last_good` (id), `previous` (the deployed id before the last commit; default `--rollback` target), `rejected` (sha).
 - **Control:** `HOLD` (reason text), `last_poll`, `alerted_hold_at`, `lock_owner` (`pid=… since=…`, informational).
-- **Per-unit tracking:** `unit.<unit>` (the release id that unit was last restarted onto).
+- **Per-unit intent:** `unit.<unit>` lists the releases that unit **may** be running: 1–8 ids, target first. It records intent, not a measurement.
+  - **Before every switch of `current`** (deploy, rollback, recovery), the target id is added to the file of every configured unit **and** every existing `unit.*` file. A stale file, for a unit since removed from SERVICES, is included because that unit may still be running and restart by itself onto whatever `current` points to.
+  - Before each restart, the target is added again.
+  - Only after that unit's restart returned 0 **and** its health check passed is the file collapsed to the single target.
+  - Going past 8 ids → held *before* switching ("too many unresolved releases").
+  - **Operator rule:** to remove a unit from SERVICES, stop and disable it, then delete `state/unit.<u>`. Otherwise its file keeps accumulating releases, and after 8 more deploys, deploys hold.
 - **DB:** `db_imported` (sha, or absent = unknown; only used by the DB hook).
-- **Write-ahead journal:** `journal` is one line, `op=deploy|rollback phase=… old=<id|-> new=<id|-> unit=<unit|-> ts=<epoch>`. It's validated with a full regex, and per phase, before anything is deleted (e.g. `building` must name a real `new` id, and `old` must match `deployed`). Invalid → "corrupt state: journal", exit 1, nothing touched.
+- **Write-ahead journal:** `journal` is one line:
+
+  `op=deploy|rollback phase=<p> old=<id|-> new=<id|-> unit=<unit|-> hook=no|yes ts=<epoch>[ failed=<phase> reason=<text>]`
+
+  - `hook=yes` from `imported` onwards: `post_switch` succeeded in this deploy, so code must never be rolled back automatically.
+  - A `held` record carries the failed phase and a reason (sanitized to `[A-Za-z0-9 ._:@/=(),-]`, ≤ 200 chars). It's written atomically before the `HOLD` file, so recovery can recreate HOLD from it.
+  - The file is ≤ 1 KiB (unit names are ≤ 80 chars).
+  - It's validated with a full regex, and per phase, before anything is deleted: e.g. `building` must name a real `new` id, and `old` must match `deployed`. Invalid → "corrupt state: journal", exit 1, nothing touched.
 - **Alert throttling:** `alerted_<key>_at` (epoch) for `hold`, `fetch` and `build`. A key alerts at most once an hour; a suppressed alert is still logged.
 
 Rules:
@@ -155,20 +167,25 @@ Rules:
   - `rejected` invalid → WARN and ignore it.
   - `last_poll` invalid or in the future → treated as absent, so the run polls now.
   - `HOLD`: present means held. Only its first line is logged, with control characters stripped, max 200 chars.
-- The journal is written **before** every side effect and set to `done` last.
-- Phases, in order: `building → switching → importing → imported → restarting:<unit> → committing → done`, plus `rolling-back`.
+- The journal is written **before** every side effect and set to `done` (or `held`) last. Any failed write, rename, link swap or sync aborts the run with the last in-progress record left in place. In that case nothing is marked done or rejected, and nothing is pruned.
+- Phases, in order: `building → switching → importing → imported → restarting:<unit> → committing → done`, plus `rolling-back` and the terminal `held`.
 
-**Reconcile** (start of every run, after taking the lock):
+**Reconcile** (start of every locking run, after taking the lock; first, before HOLD and the tick gate). Rows marked *(f)* land in phase f; until then such a record makes every locking run exit 1 ("recovery not implemented yet") without fetching or building.
 
-| Interrupted phase | Action |
+| Interrupted record | Action |
 |---|---|
 | `building` | delete `releases/.staging-<new>`, and also `releases/<new>` unless it is the deployed id (a crash after the rename leaves an unpublished release). Journal `done` (live never changed). Any failed removal leaves the journal at `building` for the next run |
-| `switching`, `restarting:*` | roll back: point `current` at `old`, restart **all** units, health-check, `rejected=new`; if that fails → HOLD |
-| `importing` (outcome unknown) | **HOLD**, never re-import automatically |
-| `imported` (DB done, restarts not started) | roll back the code only, then HOLD (old code vs new DB needs a human) |
-| `committing` | redo the commit writes (idempotent) and finish |
-| `rolling-back` | redo the rollback; if that fails → HOLD |
-| no `old` (first deploy) and any failure | HOLD + CRIT |
+| `switching` (always `hook=no`) *(f)* | roll back to `old`. This is idempotent whether or not the swap landed. First deploy → held |
+| `importing` (hook outcome unknown) *(f)* | **held**, link untouched; never re-import automatically |
+| `imported` (`hook=yes`) *(f)* | **held**, link untouched (old code against a changed DB needs a human) |
+| `restarting:<u>`, `hook=no` *(f)* | roll back to `old`; first deploy → held |
+| `restarting:<u>`, `hook=yes` *(f)* | **held**, link untouched |
+| `rolling-back` (`op=deploy`, automatic) *(f)* | redo the rollback; failure → held. `rejected` may already be written; it's rewritten with the same value |
+| `committing` (any hook) *(f)* | validate the record (release id, `.release`, `current` → it), then replay the commit writes and prune, then done |
+| `held` | recreate `HOLD` from the record's reason if it's missing; nothing else (idempotent) |
+| `op=rollback` (manual, phase g) *(f)* | redo the manual rollback (old = target, new = the release rolled back from) |
+
+Every switch of `current`, in deploy, rollback or recovery, goes through the same pin-then-switch step (see `unit.*` above).
 
 ## 8. `deploy.sh <p> [mode]`
 
@@ -227,27 +244,42 @@ Flow for `--tick` / `--deploy` / `--force`:
      - `.` and `..` components are refused at conf load.
    - Link `SHARED_PATHS_PRE`, run `build`, link `SHARED_PATHS`. Remove whatever sits at `.release`, then create it exclusively (`noclobber`) and fsync it. `mv -T` to `releases/<id>`, then fsync `releases/`.
    - **On failure:** remove staging and any unpublished `releases/<id>`, journal `done` (only after cleanup succeeded), throttled WARN, exit 1. Live is untouched, and the SHA is **not** rejected (transient errors retry next poll). If cleanup or the journal write fails, the journal stays `building` and the next run's reconcile finishes it.
-6. **Switch** (journal `switching`): `ln -s <abs path> current.tmp && mv -T current.tmp current`.
-7. **Hook** (journal `importing`): run `post_switch()` if defined. Success → journal `imported`. Failure → HOLD, roll back code.
-8. **Rolling restart:** for each unit in order:
-   1. journal `restarting:<unit>`
-   2. `sudo systemctl restart <unit>`
-   3. poll its health URL every 2s until `HEALTH_TIMEOUT` (`2xx`, or any HTTP status for `any`)
-   4. write `unit.<unit>=<id>`
+6. **Switch** (journal `switching`): refused up front if `current` exists and isn't a symlink. First pin the new id for every unit; overflow → held, nothing switched. Then `ln -s <abs releases/id> current.tmp`, `mv -T current.tmp current`, fsync `APP_ROOT`.
+7. **Hook** (journal `importing`): run `post_switch()` if defined, as a step like `build`: own process group, masked output, `RELEASE_DIR = releases/<id>`, cwd = the release.
+   - Success → `hook=yes`, journal `imported`.
+   - Failure → **held**, link left on the new release, no restarts (DB state unknown; a human decides).
+8. **Rolling restart:** for each unit in SERVICES order:
+   1. journal `restarting:<unit>`; add the target to `unit.<unit>`
+   2. `timeout -k 10 90 sudo -n systemctl restart <unit>`. The argv is exact, with no `--`, so it matches the sudoers line. Unit names must match `^[A-Za-z0-9][A-Za-z0-9@._-]{0,79}$`.
+   3. **Health check:**
+      - `curl -q -s -o /dev/null --noproxy '*' -w '%{http_code}' -m <1..5> <url>`, every 2s until `HEALTH_TIMEOUT`;
+      - it needs curl exit 0 and a 3-digit code: `2xx` = 200–299, `any` = any status except `000`;
+      - `-q` ignores `~/.curlrc`, `--noproxy` stops proxy env from redirecting the check, and with no `-L` a redirect counts as its 3xx;
+      - log messages name the unit, never the URL.
+   4. collapse `unit.<unit>` to the new id
 
    Node resolves the main module's realpath at startup. A unit not yet restarted therefore keeps loading from **its own** release dir, so old and new code don't mix.
-9. **Failure in step 8:** journal `rolling-back`, switch back to `old`, restart all units, health-check, set `rejected=NEW`, WARN. If that fails too → HOLD + CRIT.
-10. **Commit** (journal `committing`):
-    - `deployed=<id>`, `last_good=<id>`, `git update-ref refs/deployed/<id> NEW`; clear `rejected`
-    - **prune**
-    - journal `done`, INFO alert
+9. **Failure in step 8:**
+   - First deploy → **held**.
+   - `hook=yes` → **held**, link untouched.
+   - Otherwise automatic rollback:
+     - journal `rolling-back`;
+     - check the old release (real dir, valid `.release`), else held;
+     - pin, then switch back;
+     - restart and health-check **every** unit onto `old`;
+     - only after all pass: `rejected=NEW`, journal `done`, WARN, exit 1.
+   - A rollback failure → **held** with `failed=rolling-back:<unit>`, link left where it is, no `rejected`. CRIT.
+10. **Commit** (journal `committing`), in replay-safe order: `git update-ref refs/deployed/<id> NEW` → `deployed` → `last_good` → `previous=<old>` (if any) → clear `rejected` → **prune** → journal `done` → INFO alert.
 
-**Prune** keeps:
-- the `KEEP_RELEASES` newest
-- `deployed` and `last_good`
-- every id named in any `unit.*` file, since a process may still lazy-load from it
-
-Everything else is removed, together with its `refs/deployed/*`. No `/proc` guessing.
+**Prune** runs only as the last step of a commit (or its replay in phase f): every configured unit was just restarted onto the new id and passed health. It never runs during a rollback, a hold or any other recovery.
+- **What's kept:**
+  - the `KEEP_RELEASES` newest (by the id's timestamp, then its random suffix);
+  - `deployed`, `last_good` and `previous`;
+  - every id in any `unit.*` file, configured or stale.
+- **Fail-closed:** any of those state files invalid → prune skipped with a WARN.
+- **Protected ids:** kept even if their dir is missing, and their refs are never deleted.
+- **Candidates:** only real directories (not symlinks) whose name is a full release id; anything else in `releases/` is left alone.
+- **Removal:** for each victim, `rm -rf` the dir, then delete `refs/deployed/<id>`. A ref left with neither a dir nor protection, e.g. after a crash between those two steps, is deleted next time. Any failure aborts with the journal still at `committing`. No `/proc` guessing.
 
 **`--rollback [id]`:**
 - Check that the target dir and its `.release` exist.

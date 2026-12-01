@@ -1,0 +1,97 @@
+# vm-autodeploy setup
+
+How the tool is installed on a VM and how a project is added, plus how to run the test suite. Names are placeholders (`my-api`, ports 3001+). Real hostnames and confs belong in your private runbook, never in this repo.
+
+> **Status:** `install.sh` and the systemd unit files arrive in phase i, and these steps will then shrink to `install.sh tool` / `install.sh project …`. Until then, this is the manual procedure `install.sh` will automate. Don't install on a real VM before the staging-VM integration gate (PLAN §12) has passed.
+
+## 1. Prerequisites (Ubuntu 24.04+)
+
+Stock packages only: bash 5, git ≥ 2.40, openssh-client, curl, util-linux (`flock`, `setsid`), coreutils (`timeout` and friends), procps (`pgrep`, `ps`), `logger`, tar, gzip, sed, sudo, systemd ≥ 250.
+
+Each project also needs:
+- Node from `/opt/node/<ver>`: the official tarball, checksum-pinned in `node-versions.sha256` (phase i);
+- a reverse proxy such as nginx (not managed by this tool);
+- the `mysql` / `mysqldump` clients, only if the project uses the DB dump hook.
+
+## 2. Install the tool (root, once per VM)
+
+```
+/opt/vm-autodeploy/deploy.sh                  root:root 755
+/opt/vm-autodeploy/hooks/                     root:root 755 (optional helpers)
+/etc/vm-autodeploy/                           root:root 755
+/etc/vm-autodeploy/known_hosts                root:root 644   pinned GitHub SSH host keys
+/etc/systemd/system/vm-autodeploy@.service    User=deploy-%i, Type=oneshot, TimeoutStartSec=60min,
+                                              KillMode=control-group, ExecStart=/opt/vm-autodeploy/deploy.sh %i --tick
+/etc/systemd/system/vm-autodeploy@.timer      OnCalendar=minutely, Persistent=false
+```
+
+`deploy.sh` and every parent directory of the confs must be root-owned and not group- or world-writable. The script refuses to run otherwise.
+
+## 3. Add a project (root, once per project)
+
+The example uses project `my-api`, app root `/srv/vm-autodeploy/my-api`, and two instances `my-api@1.service` / `my-api@2.service` on ports 3001 and 3002.
+
+1. **Users.**
+   - `deploy-my-api` is a system user with `nologin`. It runs `deploy.sh`.
+   - `svc-my-api` is a system user that runs the app.
+2. **Directories:**
+
+   | Path | Owner, mode |
+   |---|---|
+   | `/srv/vm-autodeploy/my-api` (`APP_ROOT`) | `deploy-my-api`, 755 (deploy.sh swaps `current` here) |
+   | `APP_ROOT/repo.git`, `releases/` | `deploy-my-api`, 755 (created by deploy.sh if missing) |
+   | `APP_ROOT/state/` | `deploy-my-api`, 750 (deploy.sh enforces 750) |
+   | `APP_ROOT/shared/` | root, 755 |
+   | `APP_ROOT/shared/<path>` | runtime-writable paths (logs, sqlite) `svc-my-api`; config files `root:svc-my-api` 640. Every path listed in `SHARED_PATHS(_PRE)` must exist here before the first deploy, because deploy.sh doesn't create them |
+   | `/srv/apps/my-api` (`LIVE_LINK`) | root-owned symlink → `APP_ROOT/current`; units use this path, so they never change |
+
+3. **Deploy key.**
+   - Generate a key at `/etc/vm-autodeploy/keys/my-api`, owned by `deploy-my-api`, mode 600.
+   - Add its public half to the GitHub repo as a **read-only** deploy key.
+4. **Conf.**
+   - Create `/etc/vm-autodeploy/my-api.conf`, owned `root:deploy-my-api`, mode 640. Start from `examples/` (phase i).
+   - Bash, sourced. Required keys: `REPO BRANCH APP_ROOT SERVICES NODE_BIN`. The full key list and validation rules are in PLAN §6.
+   - Any file the conf `source`s must follow the same rules: root-owned, not group/world-writable, no symlink anywhere in its path.
+   - Health URLs and REPO must never contain credentials or tokens.
+5. **Sudoers.** Install `/etc/sudoers.d/vm-autodeploy-my-api` via `visudo`, with exact arguments and no wildcards:
+   ```
+   deploy-my-api ALL=(root) NOPASSWD: /usr/bin/systemctl restart my-api@1.service, /usr/bin/systemctl restart my-api@2.service
+   ```
+   deploy.sh runs exactly `sudo -n systemctl restart <unit>`, with no `--`, so it matches this line.
+6. **App units:**
+   - they run as `svc-my-api` with `Restart=on-failure` and `WorkingDirectory=/srv/apps/my-api[/subdir]`;
+   - ports must be above 1024;
+   - each needs a health URL that returns 2xx when ready (or use `any`).
+7. **First run by hand, then enable the timer:**
+   ```
+   sudo -u deploy-my-api /opt/vm-autodeploy/deploy.sh my-api --deploy
+   systemctl enable --now vm-autodeploy@my-api.timer
+   ```
+
+### Removing a unit from `SERVICES` later
+
+Stop and disable the unit first, then delete `APP_ROOT/state/unit.<unit>`. Otherwise its state file keeps protecting old releases, and after 8 more deploys, deploys hold with "too many unresolved releases" (INTERNALS §6).
+
+## 4. Day-to-day (until the README operator guide lands in phase j)
+
+- **Logs:** `journalctl -u vm-autodeploy@my-api` (runs), or `journalctl -t vm-autodeploy` (alerts).
+- **Deploy now:** `sudo -u deploy-my-api /opt/vm-autodeploy/deploy.sh my-api --deploy`.
+- **Rebuild the same commit:** use `--force` instead of `--deploy`. It always produces a new release id.
+- **Held:** read `APP_ROOT/state/HOLD` and `state/journal`. `--resume` arrives in phase g. Until then, clear a hold only after fixing the cause.
+- **Exit codes:** 0 ok, skipped, or busy tick; 1 failure or refusal; 64 usage; 75 busy (manual).
+
+## 5. Running the tests
+
+The suite needs Linux: bash ≥ 5, GNU coreutils, util-linux `flock` and `setsid`, procps, git, and shellcheck for linting. On a stock Ubuntu 24.04 box only shellcheck is missing (`apt install shellcheck`). The suite refuses to run as root.
+
+```bash
+bash test/test.sh                  # all cases (~4 min)
+bash test/test.sh first_deploy_ok  # one case (function name without t_)
+shellcheck -x deploy.sh test/test.sh test/stubs/_lib.sh test/stubs/{sudo,systemctl,curl,mysql,mysqldump,npm,logger,id,ssh}
+```
+
+Exit codes: 0 all passed, 1 any failure, 77 prerequisites missing.
+
+The checkout's parent directories must pass the same trust rule as a conf: no symlinks, owned by root or you, not group/world-writable. The harness checks this and names any offending path.
+
+A failing case keeps its directory under `test/tmp/` for inspection; passing cases clean up. Every system command the tool touches is stubbed, so the suite never restarts real services or calls the network.

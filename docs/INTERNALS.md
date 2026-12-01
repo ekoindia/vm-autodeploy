@@ -1,0 +1,193 @@
+# vm-autodeploy internals
+
+How `deploy.sh` works, for maintainers. The spec and rationale live in [PLAN.md](PLAN.md); this file describes the code as built. Operators should read the README instead.
+
+**Build status:** phases a–e are done: harness, sanity checks and lock, fetch and decide, build, then switch, restart, rollback, commit and prune. Still to come:
+- f: recovery of interrupted switch, restart, rollback and commit operations;
+- g: operator modes (`--hold`, `--resume`, `--rollback`, `--status`, …) and webhook alerts;
+- h: the MySQL dump hook;
+- i: `install.sh` and the systemd units.
+
+## 1. Shape of the script
+
+One bash file, about 1,000 lines once complete. It runs with `set -Eeuo pipefail` and `umask 022`. It's organised in sections, in this order:
+
+| Section | Main functions |
+|---|---|
+| arguments and conf | `parse_args`, `check_trusted_path`, `load_conf`, `validate_conf`, `parse_services` |
+| state and lock | `write_state`, `read_lines`, `read_state`, `release_sha`, `journal`, `clear_state`, `hold_deploy`, `alert`, `alert_throttled`, `take_lock` |
+| fetch and decide | `check_hold`, `tick_gate`, `fetch`, `load_current`, `decide` |
+| reconcile | `reconcile`, `recover_building`, `recover_held` |
+| build | `inside`, `mask`, `run_step`, `check_commit`, `link_shared`, `build_release` |
+| switch, restart, rollback, commit, prune | `pin_unit`, `pin_all`, `switch_to`, `health_ok`, `restart_unit`, `deploy_failed`, `rollback_deploy`, `prune`, `commit_release`, `deploy_release` |
+| main | `main` |
+
+**Test seams:** three lines near the top are fixed in the installed tool and patched only in the test suite's copy:
+
+```bash
+ETC_DIR=/etc/vm-autodeploy   # where <project>.conf, keys/ and known_hosts live
+TRUSTED_UID=0                # conf owner allowed besides root
+test_hook() { :; }           # fault injection point (no-op)
+```
+
+There's no environment variable that changes them. `fault <id>` calls `test_hook "<id>"` and `test_hook "<id>#<n>"`, where `n` counts occurrences of that id in the run, so tests can kill or fail the process at an exact point.
+
+## 2. One run, start to finish (`--tick` / `--deploy` / `--force`)
+
+1. **Arguments** → usage error exits 64.
+2. **Refuse root** (`id -u`), **validate the project name** (`^[a-z0-9-]+$`).
+3. **Conf trust:**
+   - walk `$ETC_DIR/<p>.conf` and every ancestor up to `/` as written, without resolving;
+   - any symlink, any owner other than root or `TRUSTED_UID`, or any group/world write bit → exit 1;
+   - all conf keys are `unset` before `source`, so the environment can't fill a missing key.
+4. **Validate the conf:**
+   - required keys, then bounded decimal numbers;
+   - path lists: relative, no `.`/`..`, no leading `:`;
+   - REPO allowlist: `user@host:path`, `ssh://…`, or an absolute local path;
+   - SERVICES: unit names ≤ 80 chars starting alphanumeric, http(s) health URLs without credentials;
+   - timeout budget ≤ 3600s.
+5. `--status` stops here (read-only, takes no lock).
+6. **Directories and lock:** `mkdir releases/ state/`, `chmod 750 state`, then the lock: `flock -E 75 -w 5` on fd 9.
+   - The fd is inherited by child processes on purpose.
+   - Contention: a tick exits 0, a manual run exits 75; any other lock error exits 1.
+   - `state/lock_owner` records the holder.
+7. `git init --bare repo.git` on the first run.
+8. **`reconcile`:** removes leftover raw step logs (`state/step.*`, `state/mask.*`), then acts on the journal (§5).
+9. **`check_hold`:** if `state/HOLD` exists, log it and exit 0.
+10. **`tick_gate`** (tick only): `ENABLED=no`, or less than `POLL_INTERVAL` since `last_poll` → exit 0 quietly.
+11. **`fetch`:**
+    - `timeout -k 10 $STEP_TIMEOUT git fetch --no-tags -- "$REPO" +refs/heads/B:refs/heads/B`, with pinned ssh options and `GIT_TERMINAL_PROMPT=0`;
+    - failure → throttled WARN, exit 1;
+    - `last_poll` is stamped by the EXIT trap when the run ends.
+12. **`decide`:** `NEW` = fetched tip, `CUR` = sha of the deployed release.
+    - `--force` → deploy.
+    - Otherwise skip if `NEW` is rejected or equal to `CUR`.
+    - `WATCH_PATHS` → `git diff --quiet CUR NEW -- paths`.
+13. Refuse if `current` exists and isn't a symlink.
+14. **`build_release`** (journal `building`):
+    - commit inspection: no gitlinks, no `.gitmodules`, no `filter=lfs` token in any `.gitattributes` → otherwise rejected + CRIT;
+    - `git archive | tar -x` into `releases/.staging-<id>`;
+    - `SHARED_PATHS_PRE` links, `build()` via `run_step`, `SHARED_PATHS` links;
+    - `.release`, then `mv -T` to `releases/<id>`.
+15. **`deploy_release`**:
+    - pin the new id for every unit;
+    - journal `switching` → `switch_to`;
+    - optional `post_switch` (`importing` → `imported`, sets `hook=yes`);
+    - per unit: journal `restarting:<u>` → `restart_unit`;
+    - all ok → `commit_release`; any failure → `deploy_failed`.
+16. **`commit_release`** (journal `committing`): ref → `deployed` → `last_good` → `previous` → clear `rejected` → `prune` → journal `done` → INFO alert. Exit 0.
+
+## 3. State files (`$APP_ROOT/state/`, mode 750)
+
+Every write goes through `write_state`: tmp file → fsync → `fault tmp:<name>` → `mv -f` → fsync dir → `fault write:<name>`. Every read goes through `read_lines` / `read_state`. Before parsing, a file must have a bounded size, no NUL, exactly N newline-terminated lines and a full regex match. Nothing is ever sourced or evaluated.
+
+| File | Content | When invalid |
+|---|---|---|
+| `deployed` | release id of the live release | "corrupt state", exit 1 |
+| `last_good` | release id | prune skipped (WARN) |
+| `previous` | deployed id before the last commit | prune skipped |
+| `rejected` | sha that failed health and was rolled back (skipped until a new commit) | WARN, ignored |
+| `HOLD` | reason (first line, sanitized when logged) | presence = held |
+| `last_poll` | epoch of the last completed fetch attempt | treated as absent |
+| `alerted_<key>_at` | epoch of the last alert for `fetch` / `build` / `hold` | treated as absent |
+| `lock_owner` | `pid=… since=…` | "owner unknown" |
+| `unit.<unit>` | 1–8 release ids, target first (intent, §6) | corrupt → abort before switching; prune skipped |
+| `journal` | one record (§4), ≤ 1 KiB | "corrupt state: journal", exit 1, nothing touched |
+
+Release ids look like `<sha12>-<UTC yyyymmddTHHMMSS>-<4 hex>`. Each release has a `.release` file of exactly three lines: `sha=`, `id=` (equal to the directory name), `built_at=`.
+
+## 4. The journal
+
+```
+op=deploy|rollback phase=<p> old=<id|-> new=<id|-> unit=<unit|-> hook=no|yes ts=<epoch>[ failed=<phase> reason=<text>]
+```
+
+- It's written before every side effect: `building`, `switching`, `importing`, `imported`, `restarting:<unit>`, `rolling-back`, `committing`, then `done` or `held`.
+- `hook=yes` is set from `imported` onwards. It tells recovery that `post_switch` (e.g. a DB import) succeeded, so code must never be rolled back automatically.
+- `held` is terminal. It stores the failed phase and a reason sanitized to `[A-Za-z0-9 ._:@/=(),-]` (≤ 200 chars).
+- `hold_deploy` writes the `held` record first, then `HOLD`, then the CRIT alert. If the process dies between those writes, `recover_held` recreates `HOLD` from the record.
+
+## 5. Recovery (`reconcile`)
+
+| Record | What happens now | Phase f will add |
+|---|---|---|
+| none / `done` | nothing | |
+| `building` | validate `old` against `deployed` and `new` as a real id; remove `releases/.staging-<new>` and the unpublished `releases/<new>` (never the deployed one); journal `done` | |
+| `held` | recreate `HOLD` from the reason if missing | |
+| `switching`, `restarting:*` with `hook=no` | blocks: "recovery not implemented yet", exit 1 | roll back to `old` (first deploy → held) |
+| `importing`, `imported`, `restarting:*` with `hook=yes` | blocks | held, link untouched |
+| `rolling-back` | blocks | redo the rollback |
+| `committing` | blocks | validate, then replay the commit and prune |
+
+Every in-progress phase is idempotent to replay; the order of writes in §2 is chosen for that.
+
+## 6. Units, restarts and the `unit.*` intent files
+
+`unit.<u>` names every release the unit might be running:
+- **Before any switch of `current`:** `pin_all` adds the target id to every configured unit's file **and** every existing `unit.*` file. A unit removed from SERVICES may still be running, and can restart by itself onto whatever `current` points to.
+- **Before each restart:** `restart_unit` adds the target again.
+- **Collapse:** only after `sudo -n systemctl restart` returned 0 **and** `health_ok` passed is the file collapsed to the single target.
+- **Overflow:** more than 8 ids → held before switching.
+
+That's why prune can trust these files: a release some process might use is always named somewhere. Removing a unit for good means stopping and disabling it and deleting `state/unit.<u>`.
+
+`health_ok` runs `curl -q -s -o /dev/null --noproxy '*' -w '%{http_code}' -m <1..5> <url>` every 2s until `HEALTH_TIMEOUT`. A pass needs curl exit 0 and a 3-digit code: 200–299 for `2xx`, anything but `000` for `any`.
+
+## 7. Failure handling
+
+| Situation | Result |
+|---|---|
+| fetch fails | throttled WARN, exit 1; retried next poll |
+| build or archive fails, timeout, path refusal | cleanup, journal `done`, throttled WARN, exit 1; **not** rejected |
+| commit holds a submodule or LFS | `rejected=sha`, CRIT, exit 1 (no HOLD) |
+| more than 8 unresolved releases for a unit | held before switching |
+| `post_switch` fails | held, link on the new release, no restarts |
+| restart or health fails, first deploy | held |
+| restart or health fails, `hook=yes` | held, link untouched |
+| restart or health fails, otherwise | automatic rollback; success → `rejected=NEW`, WARN; failure → held |
+| any state write, link swap, sync, ref or prune failure | abort (exit 1), journal left at the in-progress phase for recovery |
+
+Alerts go to stderr and `logger -t vm-autodeploy`, which lands in journald. Fetch and build alerts are throttled hourly per key. Webhook delivery comes in phase g.
+
+## 8. Child processes (`run_step`)
+
+`build` (and `post_switch`) run as:
+
+```bash
+PATH="$NODE_BIN:$PATH" setsid timeout -k 10 "$STEP_TIMEOUT" bash -c 'source conf; cd dir; <fn>' &
+```
+
+- **Its own process group:** `setsid` makes the step's pid also its process-group id.
+- **Reaping:** after `wait`, `kill -KILL -- -<pid>` removes anything the step left behind. If a live (non-zombie) member remains after 5s, the step has failed.
+- **Output:** goes to a private temp file (`state/step.*`, mode 600). It's masked: values of `password`, `passwd`, `pwd`, `secret`, `token`, `api_key`, and URL userinfo. It's printed only if masking succeeded.
+- **Env passed to the step:** `PROJECT APP_ROOT STATE_DIR RELEASE_DIR NEW_SHA NEW_ID OLD_SHA OLD_ID`.
+
+If `deploy.sh` itself is killed during a manual run, a surviving child keeps the inherited lock until its own `timeout` fires. That blocks new runs but never lets them overlap. Under systemd, the unit's cgroup kill covers this.
+
+## 9. Prune
+
+Prune runs only at the end of a commit. It keeps:
+- the `KEEP_RELEASES` newest (by id timestamp, then random suffix);
+- `deployed`, `last_good` and `previous`;
+- every id in every `unit.*` file.
+
+If a protecting file is invalid, prune is skipped. For each victim it removes the dir, then `refs/deployed/<id>`. A ref left without a dir and without protection is removed later. Protected ids keep their refs even if the dir is missing. `refs/deployed/<id>` keeps deployed commits reachable after a force-push or gc.
+
+## 10. Tests
+
+- **Runner:** `test/test.sh` runs each `t_*` case in a fresh `bash` process and a fresh dir under `test/tmp/`.
+- **Stubs:** `test/stubs/` shadow `sudo systemctl curl mysql mysqldump npm logger id ssh`, and a case aborts unless every one of them is a stub.
+- **How stubs decide outcomes:**
+  - `*.seq` files script per-call results;
+  - `systemctl` records which release a unit runs (`running.<u>`). Its `F` mode means the restart took effect but the command still reported failure;
+  - `curl` derives its health result from the running release's `health.<unit>` file, `curl_force`, or `curl.seq`. `T` means timeout.
+- **Fault injection:** `DIE_AT=<point>` kills the patched copy with SIGKILL at a fault point; `FAIL_AT=<point>` makes it fail there.
+
+Point names used so far:
+- `tmp:<state file>`, `write:<state file>`, `clear:<state file>`
+- `build:extracted`, `build:renamed`, `build:synced`, `step:mask`
+- `switch:linked`, `switch:swapped`, `switch:synced`
+- `restart:<u>`, `restarted:<u>`
+- `commit:ref`, `prune:dir`, `prune:ref`
+
+How to run the suite is in [SETUP.md](SETUP.md#running-the-tests).

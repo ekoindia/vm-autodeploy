@@ -15,8 +15,12 @@ MAX_BUDGET=3600 # seconds; must not exceed TimeoutStartSec in systemd/vm-autodep
 STALE_LOCK_AFTER=3600
 SHA_RE='[0-9a-f]{40}'
 ID_RE='[0-9a-f]{12}-[0-9]{8}T[0-9]{6}-[0-9a-f]{4}'
-JOURNAL_RE="op=(deploy|rollback) phase=[a-z-]+(:[A-Za-z0-9@._-]+)? old=(-|$ID_RE) new=(-|$ID_RE) unit=(-|[A-Za-z0-9@._-]+) ts=[0-9]{1,12}"
+UNIT_RE='[A-Za-z0-9][A-Za-z0-9@._-]{0,79}'
+UNIT_STATE_RE="$ID_RE( $ID_RE){0,7}" # state/unit.<u>: up to 8 candidate releases, target first
+REASON_CHARS='A-Za-z0-9 ._:@/=(),-'
+JOURNAL_RE="op=(deploy|rollback) phase=[a-z-]+(:$UNIT_RE)? old=(-|$ID_RE) new=(-|$ID_RE) unit=(-|$UNIT_RE) hook=(no|yes) ts=[0-9]{1,12}( failed=[a-z-]+(:$UNIT_RE)? reason=[$REASON_CHARS]{0,200})?"
 JOURNAL_OP=deploy
+JOURNAL_HOOK=no
 declare -A FAULT_COUNTS=()
 CONF_KEYS=(REPO BRANCH APP_ROOT SERVICES NODE_BIN ENABLED POLL_INTERVAL APP_SUBDIR WATCH_PATHS
 	SHARED_PATHS_PRE SHARED_PATHS KEEP_RELEASES HEALTH_TIMEOUT STEP_TIMEOUT ALERT_WEBHOOK_FILE
@@ -112,7 +116,7 @@ parse_services() {
 		pipes=${entry//[^|]/}
 		((${#pipes} >= 1 && ${#pipes} <= 2)) || conf_error "SERVICES: want unit|url[|expect]: $entry"
 		IFS='|' read -r unit url expect <<<"$entry"
-		[[ "$unit" =~ ^[A-Za-z0-9@._-]+$ ]] || conf_error "SERVICES: invalid unit name: $unit"
+		[[ "$unit" =~ ^$UNIT_RE$ ]] || conf_error "SERVICES: invalid unit name (max 80 chars, starts alphanumeric)"
 		[[ "$url" =~ ^https?://[^/@[:space:]]+(/[^[:space:]]*)?$ ]] ||
 			conf_error "SERVICES: health URL must be http(s) without credentials: $unit"
 		expect=${expect:-2xx}
@@ -164,13 +168,13 @@ write_state() {
 	fault "write:$1" || return 1
 }
 
-# Check <file> byte-for-byte as exactly <n> newline-terminated lines (<=512 bytes, no NUL), then load LINES.
-# Status: 0 ok, 1 missing/unreadable, 2 malformed. Contents are never sourced or evaluated.
+# Check <file> byte-for-byte as exactly <n> newline-terminated lines (<= [max] bytes, default 512, no NUL), then
+# load LINES. Status: 0 ok, 1 missing/unreadable, 2 malformed. Contents are never sourced or evaluated.
 read_lines() {
-	local file=$1 n=$2 size
+	local file=$1 n=$2 max=${3:-512} size
 	[[ -f "$file" && ! -L "$file" && -r "$file" ]] || return 1
 	size=$(wc -c <"$file")
-	((size <= 512)) || return 2
+	((size <= max)) || return 2
 	(($(tr -d '\0' <"$file" | wc -c) == size)) || return 2
 	(($(tr -cd '\n' <"$file" | wc -c) == n)) || return 2
 	[[ -z "$(tail -c 1 "$file")" ]] || return 2
@@ -178,13 +182,14 @@ read_lines() {
 	((${#LINES[@]} == n)) || return 2
 }
 
-# Load state/<name> into STATE_VALUE if it is one line fully matching <regex>. Status: 0 ok, 1 absent, 2 invalid.
+# Load state/<name> into STATE_VALUE if it is one line fully matching <regex> (max [bytes], default 512).
+# Status: 0 ok, 1 absent, 2 invalid.
 read_state() {
 	local file="$STATE_DIR/$1"
 	STATE_VALUE=''
 	[[ -e "$file" || -L "$file" ]] || return 1
 	[[ -f "$file" && -r "$file" ]] || die 1 "cannot read state file $file"
-	read_lines "$file" 1 || return 2
+	read_lines "$file" 1 "${3:-512}" || return 2
 	[[ "${LINES[0]}" =~ ^($2)$ ]] || return 2
 	STATE_VALUE=${LINES[0]}
 }
@@ -200,9 +205,28 @@ release_sha() {
 		"${id:0:12}" == "${RELEASE_SHA:0:12}" ]]
 }
 
-# Write the journal record for <phase> from JOURNAL_OP, OLD_ID, NEW_ID and an optional <unit> (PLAN §7).
+# Write the journal record for <phase> from JOURNAL_OP, OLD_ID, NEW_ID, JOURNAL_HOOK and an optional <unit> (PLAN §7).
 journal() {
-	write_state journal "op=$JOURNAL_OP phase=$1 old=${OLD_ID:--} new=${NEW_ID:--} unit=${2:--} ts=$(date +%s)"
+	write_state journal \
+		"op=$JOURNAL_OP phase=$1 old=${OLD_ID:--} new=${NEW_ID:--} unit=${2:--} hook=$JOURNAL_HOOK ts=$(date +%s)"
+}
+
+# Remove state/<name> durably (rm, dir fsync); a missing file is fine. Non-zero on failure.
+clear_state() {
+	rm -f -- "$STATE_DIR/$1" || return 1
+	sync -- "$STATE_DIR" || return 1
+	fault "clear:$1" || return 1
+}
+
+# Stop with a terminal "held" journal record (failed phase + reason), then HOLD and a CRIT alert. Exits 1.
+hold_deploy() {
+	local failed=$1 reason
+	reason=$(printf '%s' "$2" | tr -c "$REASON_CHARS" '_' | head -c 200)
+	write_state journal "op=$JOURNAL_OP phase=held old=${OLD_ID:--} new=${NEW_ID:--} unit=- hook=$JOURNAL_HOOK ts=$(date +%s) failed=$failed reason=$reason" ||
+		die 1 "cannot write the held journal record"
+	write_state HOLD "$reason" || die 1 "cannot write HOLD"
+	alert CRIT "held: $reason"
+	exit 1
 }
 
 # Log an alert and send it to journald via logger (webhook: phase g). LEVEL is INFO, WARN or CRIT.
@@ -373,7 +397,7 @@ decide() {
 reconcile() {
 	local rc=0 op phase old new
 	rm -f -- "$STATE_DIR"/step.* "$STATE_DIR"/mask.* || die 1 "cannot remove leftover step logs"
-	read_state journal "$JOURNAL_RE" || rc=$?
+	read_state journal "$JOURNAL_RE" 1024 || rc=$?
 	((rc != 1)) || return 0
 	((rc == 0)) || die 1 "corrupt state: journal is invalid"
 	read -r op phase old new _ <<<"$STATE_VALUE"
@@ -381,8 +405,16 @@ reconcile() {
 	case "$op/$phase" in
 	*/done) ;;
 	deploy/building) recover_building "$old" "$new" ;;
-	*) die 1 "corrupt state: journal phase $op/$phase is not handled" ;;
+	*/held) recover_held ;;
+	*) die 1 "interrupted $op/$phase: recovery not implemented yet" ;;
 	esac
+}
+
+# Journal "held": recreate HOLD from the record's reason if it went missing; nothing else.
+recover_held() {
+	local reason="held (see state/journal)"
+	[[ "$STATE_VALUE" != *" reason="* ]] || reason=${STATE_VALUE#* reason=}
+	[[ -e "$STATE_DIR/HOLD" ]] || write_state HOLD "$reason" || die 1 "cannot write HOLD"
 }
 
 # Journal "building": remove the staging dir and the unpublished release (never the deployed one); mark done.
@@ -397,7 +429,7 @@ recover_building() {
 			die 1 "cannot remove interrupted build $new"
 		fi
 	fi
-	JOURNAL_OP=deploy OLD_ID=$old NEW_ID=$new
+	JOURNAL_OP=deploy JOURNAL_HOOK=no OLD_ID=$old NEW_ID=$new
 	journal "done"
 }
 
@@ -588,6 +620,205 @@ build_release() {
 	log "built $NEW_ID"
 }
 
+# ---------- switch, restart, rollback, commit, prune ----------
+
+# Add <id> to state/unit.<unit> (target first, earlier candidates kept, max 8). Returns 2 on overflow.
+# The file records which releases the unit may be running (intent), so prune never removes one in use.
+pin_unit() {
+	local unit=$1 id=$2 rc=0 ids=() out cand
+	read_state "unit.$unit" "$UNIT_STATE_RE" || rc=$?
+	case "$rc" in
+	0) read -ra ids <<<"$STATE_VALUE" ;;
+	1) ;;
+	*) die 1 "corrupt state: state/unit.$unit is invalid" ;;
+	esac
+	out=("$id")
+	for cand in "${ids[@]}"; do
+		if [[ "$cand" != "$id" ]]; then out+=("$cand"); fi
+	done
+	((${#out[@]} <= 8)) || return 2
+	write_state "unit.$unit" "${out[*]}" || die 1 "cannot write state/unit.$unit"
+}
+
+# Before any switch of current: pin <id> for every unit that could follow the link (configured units and every
+# existing state/unit.* file, since a removed unit may still be running). Sets OVERFLOW_UNIT and returns 2 on overflow.
+pin_all() {
+	local unit file
+	local -A units=()
+	for unit in "${UNITS[@]}"; do units[$unit]=1; done
+	for file in "$STATE_DIR"/unit.*; do
+		if [[ -f "$file" && "$file" != *.tmp ]]; then units[${file##*/unit.}]=1; fi
+	done
+	for unit in "${!units[@]}"; do
+		[[ "$unit" =~ ^$UNIT_RE$ ]] || die 1 "corrupt state: unexpected file state/unit.$unit"
+		if ! pin_unit "$unit" "$1"; then
+			OVERFLOW_UNIT=$unit
+			return 2
+		fi
+	done
+}
+
+# Point current at releases/<id> atomically (tmp link, mv -T, dir fsync). Any failure aborts the run.
+switch_to() {
+	rm -f -- "$APP_ROOT/current.tmp" || die 1 "cannot remove current.tmp"
+	ln -s -- "$RELEASES_DIR/$1" "$APP_ROOT/current.tmp" || die 1 "cannot create current.tmp"
+	fault switch:linked || die 1 "fault switch:linked"
+	mv -T -- "$APP_ROOT/current.tmp" "$APP_ROOT/current" || die 1 "cannot switch current"
+	fault switch:swapped || die 1 "fault switch:swapped"
+	sync -- "$APP_ROOT" || die 1 "cannot sync $APP_ROOT"
+	fault switch:synced || die 1 "fault switch:synced"
+}
+
+# True once <url> answers like <expect> (2xx: 200-299; any: any HTTP status) within HEALTH_TIMEOUT, every 2s.
+# Needs curl exit 0 and a 3-digit code; ~/.curlrc (-q) and proxy settings (--noproxy) can't redirect the check.
+health_ok() {
+	local url=$1 expect=$2 deadline wait code rc
+	deadline=$(($(date +%s) + HEALTH_TIMEOUT))
+	while :; do
+		wait=$((deadline - $(date +%s)))
+		((wait >= 1)) || wait=1
+		((wait <= 5)) || wait=5
+		rc=0
+		code=$(curl -q -s -o /dev/null --noproxy '*' -w '%{http_code}' -m "$wait" "$url") || rc=$?
+		if ((rc == 0)) && [[ "$code" =~ ^[0-9]{3}$ && "$code" != 000 ]]; then
+			if [[ "$expect" == any ]] || ((10#$code >= 200 && 10#$code <= 299)); then return 0; fi
+		fi
+		(($(date +%s) + 2 <= deadline)) || return 1
+		sleep 2
+	done
+}
+
+# Restart unit #<i> onto release <id>: pin the intent, restart, health-check, then collapse the pin to <id>.
+# Status: 0 ok, 1 failed (FAIL_REASON set), 2 pin overflow.
+restart_unit() {
+	local i=$1 id=$2 unit=${UNITS[$1]} rc=0
+	pin_unit "$unit" "$id" || return 2
+	fault "restart:$unit" || die 1 "fault restart:$unit"
+	timeout -k 10 90 sudo -n systemctl restart "$unit" || rc=$?
+	fault "restarted:$unit" || die 1 "fault restarted:$unit"
+	if ((rc != 0)); then
+		FAIL_REASON="restart of $unit failed (rc $rc)"
+		return 1
+	fi
+	if ! health_ok "${URLS[$i]}" "${EXPECTS[$i]}"; then
+		FAIL_REASON="health check of $unit failed"
+		return 1
+	fi
+	write_state "unit.$unit" "$id" || die 1 "cannot write state/unit.$unit"
+}
+
+# A deploy restart failed: hold on a first deploy or after a successful post_switch; otherwise roll back.
+deploy_failed() {
+	local failed=$1 rc=$2
+	((rc != 2)) || hold_deploy "$failed" "unit has too many unresolved releases; resolve state/unit files, then --resume"
+	[[ -n "$OLD_ID" ]] || hold_deploy "$failed" "first deploy of $NEW_ID failed: $FAIL_REASON"
+	[[ "$JOURNAL_HOOK" == no ]] || hold_deploy "$failed" "deploy of $NEW_ID failed after post_switch: $FAIL_REASON"
+	rollback_deploy "$FAIL_REASON"
+}
+
+# Automatic rollback (op=deploy phase=rolling-back): back to OLD_ID, restart and health-check every unit, then
+# record NEW as rejected. Failure → held with the link left where it is. Exits 1.
+rollback_deploy() {
+	local why=$1 i rc
+	journal rolling-back
+	release_sha "$OLD_ID" || hold_deploy rolling-back "old release $OLD_ID is unusable; $why"
+	pin_all "$OLD_ID" || hold_deploy rolling-back "unit $OVERFLOW_UNIT has too many unresolved releases"
+	switch_to "$OLD_ID"
+	for i in "${!UNITS[@]}"; do
+		rc=0
+		restart_unit "$i" "$OLD_ID" || rc=$?
+		((rc == 0)) || hold_deploy "rolling-back:${UNITS[$i]}" "rollback to $OLD_ID failed: $FAIL_REASON"
+	done
+	write_state rejected "$NEW_SHA" || die 1 "cannot write state/rejected"
+	journal "done"
+	alert WARN "rolled back ${NEW_SHA:0:12} ($NEW_ID) to $OLD_ID: $why"
+	exit 1
+}
+
+# Delete releases (and their refs/deployed/<id>) beyond KEEP_RELEASES, keeping deployed, last_good, previous and
+# every id named in any state/unit.* file. Fail closed: an invalid protecting file skips the prune.
+# ponytail: "newest" is wall-clock id order; a clock jump can misorder, a sequence counter would fix it.
+prune() {
+	local -A keep=()
+	local name file id ref rc ids=() j
+	for name in deployed last_good previous; do
+		rc=0
+		read_state "$name" "$ID_RE" || rc=$?
+		case "$rc" in
+		0) keep[$STATE_VALUE]=1 ;;
+		1) ;;
+		*)
+			log "WARN prune skipped: state/$name is invalid"
+			return 0
+			;;
+		esac
+	done
+	for file in "$STATE_DIR"/unit.*; do
+		if [[ ! -e "$file" || "$file" == *.tmp ]]; then continue; fi
+		if ! read_state "${file##*/}" "$UNIT_STATE_RE"; then
+			log "WARN prune skipped: ${file##*/} is invalid"
+			return 0
+		fi
+		for id in $STATE_VALUE; do keep[$id]=1; done
+	done
+	mapfile -t ids < <(find "$RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' |
+		grep -E "^$ID_RE$" | sort -t- -k2,2 -k3,3)
+	for ((j = ${#ids[@]} - KEEP_RELEASES; j < ${#ids[@]}; j++)); do
+		if ((j >= 0)); then keep[${ids[$j]}]=1; fi
+	done
+	for id in "${ids[@]}"; do
+		[[ -z "${keep[$id]:-}" ]] || continue
+		rm -rf -- "${RELEASES_DIR:?}/$id" || die 1 "prune: cannot remove $id"
+		fault prune:dir || die 1 "fault prune:dir"
+		git -C "$REPO_DIR" update-ref -d "refs/deployed/$id" || die 1 "prune: cannot delete refs/deployed/$id"
+		fault prune:ref || die 1 "fault prune:ref"
+	done
+	while IFS= read -r ref; do
+		id=${ref#refs/deployed/}
+		if [[ -n "${keep[$id]:-}" || -d "$RELEASES_DIR/$id" ]]; then continue; fi
+		git -C "$REPO_DIR" update-ref -d "$ref" || die 1 "prune: cannot delete $ref"
+	done < <(git -C "$REPO_DIR" for-each-ref --format='%(refname)' refs/deployed/)
+	sync -- "$RELEASES_DIR" || die 1 "prune: cannot sync the releases dir"
+}
+
+# Record NEW_ID as deployed in replay-safe order (ref, deployed, last_good, previous, rejected), prune, done.
+commit_release() {
+	journal committing
+	git -C "$REPO_DIR" update-ref "refs/deployed/$NEW_ID" "$NEW_SHA" || die 1 "cannot write refs/deployed/$NEW_ID"
+	fault commit:ref || die 1 "fault commit:ref"
+	write_state deployed "$NEW_ID" || die 1 "cannot write state/deployed"
+	write_state last_good "$NEW_ID" || die 1 "cannot write state/last_good"
+	if [[ -n "$OLD_ID" ]]; then write_state previous "$OLD_ID" || die 1 "cannot write state/previous"; fi
+	clear_state rejected || die 1 "cannot clear state/rejected"
+	prune
+	journal "done"
+	alert INFO "deployed $NEW_ID (${NEW_SHA:0:12})"
+}
+
+# Switch to the built release, run post_switch, restart units with health checks; roll back or hold on failure,
+# commit on success (PLAN §8 steps 6-10).
+deploy_release() {
+	local i rc
+	JOURNAL_HOOK=no
+	pin_all "$NEW_ID" ||
+		hold_deploy switching "unit $OVERFLOW_UNIT has too many unresolved releases; stop or retire it, fix state/unit.$OVERFLOW_UNIT, then --resume"
+	journal switching
+	switch_to "$NEW_ID"
+	if declare -F post_switch >/dev/null; then
+		journal importing
+		run_step post_switch "$RELEASE_DIR" || hold_deploy importing "post_switch failed for $NEW_ID; link left on it"
+		JOURNAL_HOOK=yes
+		journal imported
+	fi
+	for i in "${!UNITS[@]}"; do
+		journal "restarting:${UNITS[$i]}" "${UNITS[$i]}"
+		rc=0
+		restart_unit "$i" "$NEW_ID" || rc=$?
+		((rc == 0)) || deploy_failed "restarting:${UNITS[$i]}" "$rc"
+	done
+	commit_release
+}
+
 # ---------- main ----------
 
 # Sanity checks, conf, lock, then the selected mode.
@@ -618,9 +849,10 @@ main() {
 		[[ "$MODE" != --tick ]] || tick_gate
 		fetch
 		decide
+		[[ ! -e "$APP_ROOT/current" || -L "$APP_ROOT/current" ]] ||
+			die 1 "$APP_ROOT/current is not a symlink; refusing to deploy"
 		build_release
-		journal "done"
-		die 1 "switch not implemented yet"
+		deploy_release
 		;;
 	*) die 1 "$MODE: not implemented yet" ;;
 	esac

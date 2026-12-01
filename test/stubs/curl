@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Stub curl. Alert mode (-K -): stores the URL from the stdin config and the body; exit code from curl_alert.seq.
 # Health mode (URL http://stub/<unit>): HTTP code from curl.seq, else curl_force, else <running release>/health.<unit>,
-# else 200; printed when -w is given; code 000 exits 7 like a refused connection.
+# else 200; printed when -w is given; code 000 exits 7 like a refused connection; T = timeout (000, exit 28).
+# Ignores -q; --noproxy takes an argument.
 # shellcheck source=SCRIPTDIR/_lib.sh
 source "$(dirname "$0")/_lib.sh"
 log_call "$@"
@@ -11,7 +12,7 @@ while (($#)); do
 	-K) config=$2 && shift ;;
 	--data-binary | -d) data=$2 && shift ;;
 	-w) write_out=$2 && shift ;;
-	-o | -m | -H) shift ;;
+	-o | -m | -H | --noproxy) shift ;;
 	http://* | https://*) url=$1 ;;
 	esac
 	shift
@@ -31,6 +32,10 @@ else
 	running=$(cat "$STUB_STATE/running.$unit" 2>/dev/null || true)
 	code=200
 	if [[ -n "$running" && -s "$running/health.$unit" ]]; then code=$(<"$running/health.$unit"); fi
+fi
+if [[ "$code" == T ]]; then
+	if [[ -n "$write_out" ]]; then printf 000; fi
+	exit 28
 fi
 if [[ -n "$write_out" ]]; then printf '%s' "$code"; fi
 if [[ "$code" == 000 ]]; then exit 7; fi
