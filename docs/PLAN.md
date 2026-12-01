@@ -334,7 +334,7 @@ Unit examples (`systemd/examples/`), all with `User=svc-<p>`, `Restart=on-failur
 ## 11. Files to build
 
 ```
-deploy.sh                 # the tool (target < 500 lines)
+deploy.sh                 # the tool, one file (target ~1,000 lines)
 install.sh                # root, idempotent. Install the tool + units, add a project:
                           #   install.sh tool              → /opt/vm-autodeploy (incl. hooks/), units, known_hosts
                           #   install.sh node <ver>        → /opt/node/<ver>, sha256 checked against node-versions.sha256
