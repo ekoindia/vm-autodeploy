@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Stub ssh: log argv; sleep $STUB_STATE/ssh_sleep seconds if set, then fail like an unreachable host.
+# shellcheck source=SCRIPTDIR/_lib.sh
+source "$(dirname "$0")/_lib.sh"
+log_call "$@"
+if [[ -s "$STUB_STATE/ssh_sleep" ]]; then sleep "$(<"$STUB_STATE/ssh_sleep")"; fi
+echo "ssh: stub: no network" >&2
+exit 255

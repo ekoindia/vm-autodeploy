@@ -13,6 +13,8 @@ test_hook() { :; }
 
 MAX_BUDGET=3600 # seconds; must not exceed TimeoutStartSec in systemd/vm-autodeploy@.service
 STALE_LOCK_AFTER=3600
+SHA_RE='[0-9a-f]{40}'
+ID_RE='[0-9a-f]{12}-[0-9]{8}T[0-9]{6}-[0-9a-f]{4}'
 CONF_KEYS=(REPO BRANCH APP_ROOT SERVICES NODE_BIN ENABLED POLL_INTERVAL APP_SUBDIR WATCH_PATHS
 	SHARED_PATHS_PRE SHARED_PATHS KEEP_RELEASES HEALTH_TIMEOUT STEP_TIMEOUT ALERT_WEBHOOK_FILE
 	DB_DUMP_DIR DB_DUMP_FILES DB_BACKUP_SCHEMAS DB_CNF DB_SED)
@@ -118,6 +120,11 @@ validate_conf() {
 	for key in REPO BRANCH APP_ROOT SERVICES NODE_BIN; do
 		[[ -n "${!key:-}" ]] || conf_error "$key is required"
 	done
+	# REPO lands in git argv: allow only forms that can't carry a password, query string or remote helper.
+	[[ "$REPO" =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._/~-]+$ ||
+		"$REPO" =~ ^ssh://([A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._/~-]+$ ||
+		"$REPO" =~ ^(file://)?/[A-Za-z0-9._/-]+$ ]] ||
+		conf_error "REPO must be git@host:path, ssh://[user@]host[:port]/path or an absolute local path"
 	git check-ref-format --branch "$BRANCH" >/dev/null 2>&1 || conf_error "BRANCH is not a valid branch name"
 	[[ "$APP_ROOT" == /* && -d "$APP_ROOT" ]] || conf_error "APP_ROOT must be an existing absolute dir"
 	[[ "$NODE_BIN" == /* && -d "$NODE_BIN" ]] || conf_error "NODE_BIN must be an existing absolute dir"
@@ -148,6 +155,41 @@ write_state() {
 	mv -f "$tmp" "$final" || return 1
 	sync "$STATE_DIR" || return 1
 	fault "write:$1" || return 1
+}
+
+# Check <file> byte-for-byte as exactly <n> newline-terminated lines (<=512 bytes, no NUL), then load LINES.
+# Status: 0 ok, 1 missing/unreadable, 2 malformed. Contents are never sourced or evaluated.
+read_lines() {
+	local file=$1 n=$2 size
+	[[ -f "$file" && -r "$file" ]] || return 1
+	size=$(wc -c <"$file")
+	((size <= 512)) || return 2
+	(($(tr -d '\0' <"$file" | wc -c) == size)) || return 2
+	(($(tr -cd '\n' <"$file" | wc -c) == n)) || return 2
+	[[ -z "$(tail -c 1 "$file")" ]] || return 2
+	mapfile -t LINES <"$file"
+	((${#LINES[@]} == n)) || return 2
+}
+
+# Load state/<name> into STATE_VALUE if it is one line fully matching <regex>. Status: 0 ok, 1 absent, 2 invalid.
+read_state() {
+	local file="$STATE_DIR/$1"
+	STATE_VALUE=''
+	[[ -e "$file" || -L "$file" ]] || return 1
+	[[ -f "$file" && -r "$file" ]] || die 1 "cannot read state file $file"
+	read_lines "$file" 1 || return 2
+	[[ "${LINES[0]}" =~ ^($2)$ ]] || return 2
+	STATE_VALUE=${LINES[0]}
+}
+
+# Validate releases/<id>/.release (sha=, id=, built_at=; id matches its dir and the sha prefix); set RELEASE_SHA.
+release_sha() {
+	local id=$1
+	read_lines "$RELEASES_DIR/$id/.release" 3 || return 1
+	[[ "${LINES[0]}" =~ ^sha=($SHA_RE)$ ]] || return 1
+	RELEASE_SHA=${BASH_REMATCH[1]}
+	[[ "${LINES[1]}" == "id=$id" && "${LINES[2]}" =~ ^built_at=[0-9]{8}T[0-9]{6}Z$ &&
+		"${id:0:12}" == "${RELEASE_SHA:0:12}" ]]
 }
 
 # Report who holds the lock; state/lock_owner is untrusted input, so parse strictly and never evaluate it.
@@ -190,10 +232,103 @@ show_status() {
 	echo "$PROJECT: status not implemented yet"
 }
 
+# EXIT trap: after any fetch attempt, stamp state/last_poll at run completion. Never hides an earlier failure.
+# shellcheck disable=SC2317 # invoked via trap
+on_exit() {
+	local rc=$1
+	[[ -n "${POLL_ATTEMPTED:-}" ]] || return 0
+	if ! write_state last_poll "$(date +%s)"; then
+		log "WARN could not record last_poll"
+		((rc != 0)) || exit 1
+	fi
+}
+
+# ---------- fetch and decide ----------
+
+# Exit 0 while state/HOLD exists, logging its first line without control characters (max 200 chars).
+check_hold() {
+	[[ -e "$STATE_DIR/HOLD" ]] || return 0
+	local reason
+	reason=$(head -n 1 "$STATE_DIR/HOLD" 2>/dev/null | tr -d '[:cntrl:]' | head -c 200 || true)
+	die 0 "held: ${reason:-no reason given}; run --resume to clear"
+}
+
+# --tick only: exit 0 quietly when disabled or POLL_INTERVAL hasn't passed since state/last_poll.
+tick_gate() {
+	[[ "$ENABLED" == yes ]] || exit 0
+	local rc=0 now last
+	read_state last_poll '[0-9]{1,12}' || rc=$?
+	((rc == 0)) || return 0 # absent or invalid: poll now
+	now=$(date +%s)
+	last=$((10#$STATE_VALUE))
+	((last <= now)) || return 0 # future: poll now
+	((now - last >= POLL_INTERVAL)) || exit 0
+}
+
+# Fetch BRANCH from REPO into repo.git under STEP_TIMEOUT and set NEW to the fetched tip.
+fetch() {
+	local rc=0
+	printf -v GIT_SSH_COMMAND 'ssh -i %q -o IdentitiesOnly=yes -o UserKnownHostsFile=%q -o StrictHostKeyChecking=yes -o BatchMode=yes' \
+		"$ETC_DIR/keys/$PROJECT" "$ETC_DIR/known_hosts"
+	export GIT_SSH_COMMAND GIT_TERMINAL_PROMPT=0
+	POLL_ATTEMPTED=1
+	timeout -k 10 "$STEP_TIMEOUT" git -C "$REPO_DIR" fetch --no-tags --quiet -- "$REPO" \
+		"+refs/heads/$BRANCH:refs/heads/$BRANCH" || rc=$?
+	((rc == 0)) || die 1 "WARN fetch failed (rc $rc)"
+	NEW=$(git -C "$REPO_DIR" rev-parse --verify --quiet "refs/heads/$BRANCH^{commit}") ||
+		die 1 "fetched ref refs/heads/$BRANCH is missing"
+	[[ "$NEW" =~ ^$SHA_RE$ ]] || die 1 "unexpected sha for refs/heads/$BRANCH"
+}
+
+# Set CUR to the live release's sha (empty before the first deploy); corrupt deployed state is fatal.
+load_current() {
+	local rc=0
+	CUR='' DEPLOYED_ID=''
+	read_state deployed "$ID_RE" || rc=$?
+	((rc != 1)) || return 0
+	((rc == 0)) || die 1 "corrupt state: state/deployed is invalid"
+	DEPLOYED_ID=$STATE_VALUE
+	release_sha "$DEPLOYED_ID" || die 1 "corrupt state: releases/$DEPLOYED_ID/.release is missing or invalid"
+	CUR=$RELEASE_SHA
+}
+
+# Decide whether NEW gets deployed; logs one "decide:" line. Returns to deploy, exits 0 to skip.
+decide() {
+	local rc=0 rejected='' paths
+	load_current
+	if [[ "$MODE" == --force ]]; then
+		log "decide: deploy ${NEW:0:12} (forced)"
+		return 0
+	fi
+	read_state rejected "$SHA_RE" || rc=$?
+	case "$rc" in
+	0) rejected=$STATE_VALUE ;;
+	2) log "WARN ignoring invalid state/rejected" ;;
+	esac
+	[[ "$NEW" != "$rejected" ]] || die 0 "decide: skip (${NEW:0:12} was rejected)"
+	if [[ -z "$CUR" ]]; then
+		log "decide: deploy ${NEW:0:12} (first deploy)"
+		return 0
+	fi
+	[[ "$NEW" != "$CUR" ]] || die 0 "decide: skip (up to date at ${CUR:0:12})"
+	if [[ -n "${WATCH_PATHS:-}" ]]; then
+		read -ra paths <<<"$WATCH_PATHS"
+		rc=0
+		git -C "$REPO_DIR" diff --quiet "$CUR" "$NEW" -- "${paths[@]}" 2>/dev/null || rc=$?
+		case "$rc" in
+		0) die 0 "decide: skip (no changes under WATCH_PATHS since ${CUR:0:12})" ;;
+		1) ;;
+		*) log "WARN watch diff failed (rc $rc), treating as changed" ;;
+		esac
+	fi
+	log "decide: deploy ${NEW:0:12} (new commit)"
+}
+
 # ---------- main ----------
 
 # Sanity checks, conf, lock, then the selected mode.
 main() {
+	trap 'on_exit "$?"' EXIT
 	parse_args "$@"
 	[[ "$(id -u)" != 0 ]] || die 1 "refusing to run as root"
 	[[ "$PROJECT" =~ ^[a-z0-9-]+$ ]] || die 64 "invalid project name (allowed: a-z 0-9 -)"
@@ -212,7 +347,17 @@ main() {
 	chmod 750 "$STATE_DIR"
 	take_lock
 	[[ -d "$REPO_DIR" ]] || git init -q --bare "$REPO_DIR"
-	die 1 "$MODE: not implemented yet"
+	# Reconcile goes here (phase f): first, before HOLD and the tick gate, in every locking mode.
+	case "$MODE" in
+	--tick | --deploy | --force)
+		check_hold
+		[[ "$MODE" != --tick ]] || tick_gate
+		fetch
+		decide
+		die 1 "build not implemented yet"
+		;;
+	*) die 1 "$MODE: not implemented yet" ;;
+	esac
 }
 
 main "$@"

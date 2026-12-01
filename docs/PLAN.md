@@ -102,7 +102,7 @@ The timer fires every minute. `deploy.sh --tick` returns at once unless `POLL_IN
 
 | Key | Required | Default | Meaning |
 |---|---|---|---|
-| `REPO` | ✓ | | `git@github.com:<org>/<repo>.git` |
+| `REPO` | ✓ | | `git@github.com:<org>/<repo>.git`. It goes into git's argv, so only these forms are accepted: `user@host:path`, `ssh://[user@]host[:port]/path`, or an absolute local path (`/…` or `file:///…`). That refuses passwords in the URL, query strings, `https://` and remote helpers (`ext::`). The check can't spot a token hidden in a host or path, so the operator must keep REPO free of secrets anywhere |
 | `BRANCH` | ✓ | | e.g. `dev` (staging) / `main` (production) |
 | `APP_ROOT` | ✓ | | e.g. `/srv/vm-autodeploy/myapi` |
 | `SERVICES` | ✓ | | space-separated `unit\|health_url\|expect`; expect = `2xx` (default; `unit\|url` and `unit\|url\|` both mean 2xx) or `any`. Restarted in order. Health URLs are http(s), and `user:pass@` is refused. They show up in curl argv and logs, so they must carry no credentials or tokens anywhere, query string included |
@@ -141,6 +141,14 @@ Files in `state/`:
 
 Rules:
 - Every state write is `printf > tmp && sync tmp && mv tmp final && sync dir`.
+- **Reading state** never sources or evaluates it. Before parsing, a file must be at most 512 bytes, contain no NUL, and hold exactly the expected number of newline-terminated lines (the final newline is required). Each line must fully match its regex: id `[0-9a-f]{12}-[0-9]{8}T[0-9]{6}-[0-9a-f]{4}`, sha 40 hex, epoch up to 12 digits (parsed base 10).
+- `.release` is exactly `sha=<40 hex>`, `id=<id>`, `built_at=<YYYYmmddTHHMMSSZ>`. The id must equal the directory name, and the id's first 12 characters must equal the sha's.
+- What happens when a file is invalid:
+  - `deployed`, or its `.release`, invalid → "corrupt state", exit 1 (no guessing).
+  - Unreadable state file → exit 1.
+  - `rejected` invalid → WARN and ignore it.
+  - `last_poll` invalid or in the future → treated as absent, so the run polls now.
+  - `HOLD`: present means held. Only its first line is logged, with control characters stripped, max 200 chars.
 - The journal is written **before** every side effect and set to `done` last.
 - Phases, in order: `building → switching → importing → imported → restarting:<unit> → committing → done`, plus `rolling-back`.
 
@@ -179,16 +187,17 @@ Modes:
 
 Exit codes: 0 ok, skipped, or busy tick; 1 refusal or failure; 64 usage error or bad project name; 75 busy (manual modes).
 
-Flow for `--tick` / `--deploy`:
-1. Sanity checks (§4). Lock. Reconcile (§7).
-2. `HOLD` present → re-alert at most hourly, exit 0. Tick only: interval not elapsed or `ENABLED=no` → exit 0.
-3. **Fetch** (`timeout $STEP_TIMEOUT`):
-   - `GIT_SSH_COMMAND="ssh -i <key> -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/vm-autodeploy/known_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes"`
-   - `git fetch --no-tags origin +refs/heads/$BRANCH:refs/heads/$BRANCH`
-   - A missing branch or a fetch error → WARN (throttled), exit 1.
-4. **Decide.**
-   - Set `NEW` = tip and `CUR` = sha in `releases/$(deployed)/.release`.
-   - Skip when `NEW == CUR`, or `NEW == rejected` (unless `--force`).
+Flow for `--tick` / `--deploy` / `--force`:
+1. Sanity checks (§4). Lock. Reconcile (§7): first, before HOLD and the tick gate.
+2. `HOLD` present → re-alert at most hourly, exit 0. This applies to `--force` too; `--resume` first. Tick only: `ENABLED=no`, or less than `POLL_INTERVAL` since `last_poll` → exit 0 quietly.
+3. **Fetch** (`timeout -k 10 $STEP_TIMEOUT`):
+   - `GIT_SSH_COMMAND="ssh -i <key> -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/vm-autodeploy/known_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes"`, with the paths quoted via `printf %q`. Also `GIT_TERMINAL_PROMPT=0`.
+   - `git fetch --no-tags -- "$REPO" +refs/heads/$BRANCH:refs/heads/$BRANCH`. It fetches straight from the REPO URL: there's no `origin` remote, so a REPO edit applies on the next run.
+   - A missing branch or a fetch error → WARN (throttled), exit 1. A local ref left from an earlier fetch is never used after a failed fetch.
+   - `last_poll` is stamped by the EXIT trap **when the run ends**, after every fetch attempt, whether it worked or not. That way a long build doesn't shorten the interval, and a broken remote is retried once per interval rather than every minute. If that write fails, the run reports failure (exit 1) without masking an earlier error.
+4. **Decide.** Each decision is logged as one line: `decide: deploy <sha12> (<reason>)` or `decide: skip (<reason>)`.
+   - Set `NEW` = fetched tip and `CUR` = sha in `releases/$(deployed)/.release` (empty before the first deploy).
+   - `--force` always deploys. Otherwise skip when `NEW == rejected` or `NEW == CUR`.
    - With `WATCH_PATHS`: `git diff --quiet CUR NEW -- $WATCH_PATHS`. Exit 0 → skip (the baseline stays `CUR`, so a later change still diffs against what's deployed). 1 → deploy. Anything else → treat as changed.
    - **Include every build input** in `WATCH_PATHS`: root `package.json`, lockfile, workspace deps.
 5. **Build** (journal `building`) in `releases/.staging-<id>`:
@@ -319,7 +328,7 @@ systemd/vm-autodeploy@.timer
 systemd/examples/{my-api@.service,my-service.service,my-backend.service}
 examples/{api-two-instances,single-build,monorepo-package}.conf
 test/test.sh              # assert-based, stubs on PATH, temp git repo; no framework. Exit 0 pass, 1 fail, 77 prereqs missing
-test/stubs/{sudo,systemctl,curl,mysql,mysqldump,npm,logger,id}  # + _lib.sh (call log, per-call .seq outcomes)
+test/stubs/{sudo,systemctl,curl,mysql,mysqldump,npm,logger,id,ssh}  # + _lib.sh (call log, per-call .seq outcomes)
 README.md                 # operate: status, logs, deploy now, rollback, HOLD/resume, DB restore, add project
 LICENSE                   # MIT
 ```

@@ -71,7 +71,7 @@ setup_case() {
 	export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 	export PATH="$STUBS_DIR:$PATH"
 	local stub
-	for stub in sudo systemctl curl mysql mysqldump npm logger id; do
+	for stub in sudo systemctl curl mysql mysqldump npm logger id ssh; do
 		[[ "$(command -v "$stub")" == "$STUBS_DIR/$stub" ]] || fail "stub $stub not on PATH; refusing to run real commands"
 	done
 	mkdir -p "$STUB_STATE" "$APP_ROOT/shared" "$ETC" "$CASE_DIR/node/bin"
@@ -623,6 +623,338 @@ t_write_state_atomic() {
 	run env FAIL_AT=write:lock_owner "$BASH" "$CASE_DIR/deploy.sh" test --tick
 	assert_rc 1
 	[[ "$(<"$owner")" != "$before" ]] || fail "post-rename failure: new value should be in place"
+}
+
+# ---------- phase c helpers ----------
+
+# Print origin's current tip sha.
+origin_tip() { git -C "$ORIGIN" rev-parse HEAD; }
+
+# Print the sha of refs/heads/<branch> in the deploy repo, or nothing if absent.
+repo_ref() { git -C "$APP_ROOT/repo.git" rev-parse --verify --quiet "refs/heads/$1" 2>/dev/null || true; }
+
+# Seed a deployed release for <sha> (releases/<id>/.release + state/deployed); print the id.
+seed_deployed() {
+	local sha=$1 id="${1:0:12}-20260101T000000-abcd"
+	mkdir -p "$APP_ROOT/releases/$id" "$APP_ROOT/state"
+	printf 'sha=%s\nid=%s\nbuilt_at=20260101T000000Z\n' "$sha" "$id" >"$APP_ROOT/releases/$id/.release"
+	printf '%s\n' "$id" >"$APP_ROOT/state/deployed"
+	printf '%s\n' "$id"
+}
+
+# Assert state/last_poll holds an epoch no older than <since>.
+assert_polled_since() {
+	local value
+	value=$(cat "$APP_ROOT/state/last_poll" 2>/dev/null || true)
+	if [[ "$value" =~ ^[0-9]+$ ]] && ((value >= $1)); then return 0; fi
+	fail "last_poll [$value] not stamped since $1"
+}
+
+# ---------- phase c: tick gate, fetch, decide ----------
+
+t_first_tick_fetches() {
+	write_conf
+	make_deploy
+	local tip start
+	tip=$(origin_tip)
+	start=$(date +%s)
+	run_deploy test --tick
+	assert_eq "$(repo_ref main)" "$tip"
+	assert_grep "$OUT" "^decide: deploy ${tip:0:12} \(first deploy\)$"
+	assert_polled_since "$start"
+}
+
+t_tick_interval() {
+	write_conf POLL_INTERVAL=300
+	make_deploy
+	mkdir -p "$APP_ROOT/state"
+	local now
+	now=$(date +%s)
+	echo "$now" >"$APP_ROOT/state/last_poll"
+	run_deploy test --tick
+	assert_rc 0
+	assert_eq "$(repo_ref main)" ""
+	assert_eq "$(<"$APP_ROOT/state/last_poll")" "$now"
+	echo "$((now - 300 + 30))" >"$APP_ROOT/state/last_poll"
+	run_deploy test --tick
+	assert_rc 0
+	assert_eq "$(repo_ref main)" ""
+	echo "$((now - 300))" >"$APP_ROOT/state/last_poll"
+	run_deploy test --tick
+	assert_eq "$(repo_ref main)" "$(origin_tip)"
+	assert_polled_since "$now"
+}
+
+t_last_poll_parsing() {
+	write_conf
+	make_deploy
+	mkdir -p "$APP_ROOT/state"
+	local now value
+	now=$(date +%s)
+	for value in 000000000008 abc 99999999999 "$(printf '%0600d' 0)"; do
+		printf '%s\n' "$value" >"$APP_ROOT/state/last_poll"
+		run_deploy test --tick
+		assert_polled_since "$now"
+	done
+}
+
+t_tick_disabled() {
+	write_conf ENABLED=no
+	make_deploy
+	run_deploy test --tick
+	assert_rc 0
+	assert_eq "$(repo_ref main)" ""
+	assert_no_file "$APP_ROOT/state/last_poll"
+	run_deploy test --deploy
+	assert_eq "$(repo_ref main)" "$(origin_tip)"
+	assert_grep "$OUT" '^decide: deploy'
+}
+
+t_manual_deploy_resets_interval() {
+	write_conf
+	make_deploy
+	run_deploy test --deploy
+	assert_grep "$OUT" '^decide: deploy'
+	run_deploy test --tick
+	assert_rc 0
+	assert_no_grep "$OUT" 'decide:'
+}
+
+t_noop_tick() {
+	write_conf
+	make_deploy
+	local start
+	seed_deployed "$(origin_tip)" >/dev/null
+	start=$(date +%s)
+	run_deploy test --tick
+	assert_rc 0
+	assert_grep "$OUT" '^decide: skip \(up to date'
+	assert_polled_since "$start"
+}
+
+t_rejected() {
+	write_conf
+	make_deploy
+	local first second
+	first=$(origin_tip)
+	second=$(origin_commit app.js v1)
+	seed_deployed "$first" >/dev/null
+	echo "$second" >"$APP_ROOT/state/rejected"
+	run_deploy test --deploy
+	assert_rc 0
+	assert_grep "$OUT" "^decide: skip \(${second:0:12} was rejected\)"
+	run_deploy test --force
+	assert_grep "$OUT" "^decide: deploy ${second:0:12} \(forced\)"
+	echo garbage >"$APP_ROOT/state/rejected"
+	run_deploy test --deploy
+	assert_grep "$OUT" 'WARN ignoring invalid state/rejected'
+	assert_grep "$OUT" "^decide: deploy ${second:0:12}"
+}
+
+t_force_live_sha() {
+	write_conf
+	make_deploy
+	local tip
+	tip=$(origin_tip)
+	seed_deployed "$tip" >/dev/null
+	run_deploy test --force
+	assert_grep "$OUT" "^decide: deploy ${tip:0:12} \(forced\)"
+}
+
+t_watch_paths() {
+	write_conf 'WATCH_PATHS="src package.json"'
+	make_deploy
+	local base id related
+	base=$(origin_commit src/a.js 1)
+	id=$(seed_deployed "$base")
+	origin_commit docs/x.md 1 >/dev/null
+	run_deploy test --deploy
+	assert_rc 0
+	assert_grep "$OUT" '^decide: skip \(no changes under WATCH_PATHS'
+	assert_eq "$(<"$APP_ROOT/state/deployed")" "$id"
+	related=$(origin_commit src/b.js 1)
+	run_deploy test --deploy
+	assert_grep "$OUT" "^decide: deploy ${related:0:12} \(new commit\)"
+}
+
+t_watch_diff_error() {
+	write_conf 'WATCH_PATHS="src"'
+	make_deploy
+	local tip missing
+	tip=$(origin_commit src/a.js 1)
+	missing="${tip:0:12}0000000000000000000000000000"
+	seed_deployed "$missing" >/dev/null
+	run_deploy test --deploy
+	assert_grep "$OUT" 'WARN watch diff failed'
+	assert_grep "$OUT" "^decide: deploy ${tip:0:12}"
+	(($(grep -n 'watch diff failed' "$OUT" | cut -d: -f1) < $(grep -n '^decide:' "$OUT" | cut -d: -f1))) ||
+		fail "fallback warning must precede the decision"
+}
+
+t_force_push() {
+	write_conf
+	make_deploy
+	local old rewritten
+	old=$(origin_commit app.js v1)
+	seed_deployed "$old" >/dev/null
+	rewritten=$(origin_rewrite app.js v1-rewritten)
+	run_deploy test --deploy
+	assert_eq "$(repo_ref main)" "$rewritten"
+	assert_grep "$OUT" "^decide: deploy ${rewritten:0:12}"
+}
+
+t_branch_with_slash() {
+	git -C "$ORIGIN" checkout -q -b release/v1
+	local tip
+	tip=$(origin_commit app.js r1)
+	write_conf BRANCH=release/v1
+	make_deploy
+	run_deploy test --deploy
+	assert_eq "$(repo_ref release/v1)" "$tip"
+	assert_grep "$OUT" "^decide: deploy ${tip:0:12}"
+}
+
+t_stale_ref_after_fetch_failure() {
+	git -C "$ORIGIN" checkout -q -b feature
+	origin_commit f.txt 1 >/dev/null
+	write_conf BRANCH=feature
+	make_deploy
+	run_deploy test --deploy
+	assert_grep "$OUT" '^decide: deploy'
+	git -C "$ORIGIN" checkout -q main
+	git -C "$ORIGIN" branch -q -D feature
+	run_deploy test --deploy
+	assert_rc 1
+	assert_grep "$OUT" 'fetch failed'
+	assert_no_grep "$OUT" 'decide:'
+}
+
+t_hold_blocks() {
+	write_conf
+	make_deploy
+	mkdir -p "$APP_ROOT/state"
+	printf 'bad release\r\033[2Kdecide: deploy fake\nsecond line\n' >"$APP_ROOT/state/HOLD"
+	local mode
+	for mode in --tick --deploy --force; do
+		run_deploy test "$mode"
+		assert_rc 0
+		assert_grep "$OUT" 'held: bad release'
+		assert_no_grep "$OUT" '^decide:'
+		assert_no_grep "$OUT" 'second line'
+		if grep -q $'[\r\033]' "$OUT"; then fail "$mode: control chars from HOLD reached the log"; fi
+	done
+	assert_eq "$(repo_ref main)" ""
+	assert_no_file "$APP_ROOT/state/last_poll"
+}
+
+t_fetch_missing_branch() {
+	write_conf BRANCH=nope
+	make_deploy
+	run_deploy test --tick
+	assert_rc 1
+	assert_grep "$OUT" 'fetch failed'
+	assert_file "$APP_ROOT/state/last_poll"
+	run_deploy test --tick
+	assert_rc 0
+	assert_no_grep "$OUT" 'fetch failed'
+}
+
+t_fetch_ssh_timeout() {
+	write_conf 'REPO=ssh://git@stub.invalid/x.git' STEP_TIMEOUT=1
+	make_deploy
+	echo 29.123 >"$STUB_STATE/ssh_sleep"
+	local start
+	start=$(date +%s)
+	run_deploy test --deploy
+	assert_rc 1
+	(($(date +%s) - start < 15)) || fail "fetch was not cut off by STEP_TIMEOUT"
+	assert_grep "$OUT" 'fetch failed \(rc (124|137)\)'
+	assert_grep "$STUB_LOG" "^ssh .*-i $ETC/keys/test( |$)"
+	assert_grep "$STUB_LOG" '^ssh .*-o IdentitiesOnly=yes'
+	assert_grep "$STUB_LOG" "^ssh .*-o UserKnownHostsFile=$ETC/known_hosts( |$)"
+	assert_grep "$STUB_LOG" '^ssh .*-o StrictHostKeyChecking=yes'
+	assert_grep "$STUB_LOG" '^ssh .*-o BatchMode=yes'
+	sleep 1
+	if pgrep -f 'sleep 29\.123' >/dev/null; then fail "stray ssh/sleep survived the timeout"; fi
+}
+
+t_last_poll_stamped_at_completion() {
+	write_conf 'REPO=ssh://git@stub.invalid/x.git' STEP_TIMEOUT=30
+	make_deploy
+	echo 3 >"$STUB_STATE/ssh_sleep"
+	local start
+	start=$(date +%s)
+	run_deploy test --deploy
+	assert_rc 1
+	assert_polled_since $((start + 3))
+}
+
+t_corrupt_state() {
+	write_conf
+	make_deploy
+	local tip id release
+	tip=$(origin_tip)
+	id=$(seed_deployed "$tip")
+	release="$APP_ROOT/releases/$id/.release"
+	expect_corrupt() {
+		run_deploy test --deploy
+		[[ "$RC" == 1 ]] || fail "$1: expected rc 1, got $RC: $(<"$OUT")"
+		grep -qE 'corrupt state|cannot read' "$OUT" || fail "$1: not reported as corrupt: $(<"$OUT")"
+		assert_no_grep "$OUT" '^decide:'
+	}
+	local good_deployed good_release
+	good_deployed=$(<"$APP_ROOT/state/deployed")
+	good_release=$(<"$release")
+	printf 'garbage\n' >"$APP_ROOT/state/deployed" && expect_corrupt garbage
+	printf '%s\n\n' "$id" >"$APP_ROOT/state/deployed" && expect_corrupt "blank line"
+	printf '%s' "$id" >"$APP_ROOT/state/deployed" && expect_corrupt "no newline"
+	printf '%s\nextra\n' "$id" >"$APP_ROOT/state/deployed" && expect_corrupt "extra line"
+	printf '%s\0\n' "$id" >"$APP_ROOT/state/deployed" && expect_corrupt NUL
+	# shellcheck disable=SC2016 # literal $(...) proves state is never evaluated
+	printf '$(touch %s)\n' "$CASE_DIR/pwned" >"$APP_ROOT/state/deployed" && expect_corrupt literal
+	assert_no_file "$CASE_DIR/pwned"
+	printf '%0600d\n' 0 >"$APP_ROOT/state/deployed" && expect_corrupt oversized
+	printf 'aaaaaaaaaaaa-20260101T000000-abcd\n' >"$APP_ROOT/state/deployed" && expect_corrupt "missing release"
+	printf '%s\n' "$good_deployed" >"$APP_ROOT/state/deployed"
+	printf 'sha=%s\n%s\n' "$tip" "$good_release" >"$release" && expect_corrupt "duplicate sha"
+	printf 'sha=%s\nid=other\nbuilt_at=20260101T000000Z\n' "$tip" >"$release" && expect_corrupt "id mismatch"
+	printf 'sha=%s\nid=%s\nbuilt_at=20260101T000000Z\n' "$(printf '%040d' 0)" "$id" >"$release" && expect_corrupt "prefix mismatch"
+	printf '%s\n' "$good_release" >"$release"
+	chmod 000 "$APP_ROOT/state/deployed" && expect_corrupt unreadable
+	chmod 600 "$APP_ROOT/state/deployed"
+	run_deploy test --deploy
+	assert_rc 0
+	assert_grep "$OUT" '^decide: skip \(up to date'
+}
+
+t_last_poll_write_failure() {
+	write_conf
+	make_deploy
+	seed_deployed "$(origin_tip)" >/dev/null
+	local point
+	for point in tmp:last_poll write:last_poll; do
+		run env FAIL_AT="$point" "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+		assert_rc 1
+		assert_grep "$OUT" 'could not record last_poll'
+	done
+	write_conf BRANCH=nope
+	run env FAIL_AT=tmp:last_poll "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+	assert_rc 1
+	assert_grep "$OUT" 'fetch failed'
+	assert_grep "$OUT" 'could not record last_poll'
+}
+
+t_repo_allowlist() {
+	make_deploy
+	assert_conf_refused REPO 'REPO=https://u:t@host.invalid/x.git'
+	assert_conf_refused REPO 'REPO=https://host.invalid/x.git?token=SECRET123'
+	assert_no_grep "$OUT" 'SECRET123'
+	assert_conf_refused REPO 'REPO=ssh://u:p@host.invalid/x'
+	assert_conf_refused REPO "REPO='ext::sh -c x'"
+	assert_conf_refused REPO 'REPO=-oProxyCommand=x'
+	assert_conf_refused REPO 'REPO=http://host.invalid/x.git'
+	assert_conf_ok 'REPO=git@github.com:o/r.git'
+	assert_conf_ok 'REPO=ssh://git@ssh.github.com:443/o/r.git'
 }
 
 # ---------- runner ----------
