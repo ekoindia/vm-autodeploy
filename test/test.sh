@@ -3472,6 +3472,48 @@ t_pinned_data() {
 		sed 's|/opt/node/||' | sort -u)
 }
 
+# ---------- phase j: README operator guide ----------
+
+# Print every backtick span in column 2 of the table rows under README heading <heading>, one per line.
+readme_messages() {
+	awk -v h="$1" '/^## / { in_sec = ($0 == h) } in_sec && /^\|/' "$ROOT_DIR/README.md" |
+		while IFS='|' read -r _ _ col _; do grep -o '`[^`]*`' <<<"$col" | tr -d '`' || true; done
+}
+
+# Print an ERE for message template <t>: literal text escaped, each <placeholder> as .*
+template_re() {
+	local t=$1 re=''
+	while [[ "$t" =~ ^([^\<]*)\<[^\>]*\>(.*)$ ]]; do
+		re+="$(sed 's/[][\.*^$()+?{}|/]/\\&/g' <<<"${BASH_REMATCH[1]}").*"
+		t=${BASH_REMATCH[2]}
+	done
+	re+=$(sed 's/[][\.*^$()+?{}|/]/\\&/g' <<<"$t")
+	printf '%s\n' "$re"
+}
+
+t_readme_consistency() {
+	local readme="$ROOT_DIR/README.md" usage mode modes=() entry section min msg n
+	usage=$(sed -n 's/.*"usage: deploy\.sh <project> \[\(.*\)\]"$/\1/p' "$ROOT_DIR/deploy.sh")
+	[[ -n "$usage" ]] || fail "deploy.sh usage line not found"
+	mapfile -t modes < <(grep -oE -- '--[a-z-]+' <<<"$usage")
+	assert_eq "${#modes[@]}" 9 "usage modes"
+	while read -r mode; do
+		printf '%s\n' "${modes[@]}" | grep -qx -- "$mode" || fail "README uses unknown mode $mode"
+	done < <(grep -oE 'deploy\.sh [a-z<>-]+ --[a-z-]+' "$readme" | grep -oE -- '--[a-z-]+$')
+	for mode in "${modes[@]}"; do
+		grep -qE -- "deploy\.sh [a-z<>-]+ $mode([^a-z-]|\$)" "$readme" || fail "mode $mode is not documented in README"
+	done
+	for entry in "## Logs and alerts:10" "## When a project is held:12"; do
+		section=${entry%:*} min=${entry##*:} n=0
+		while IFS= read -r msg; do
+			grep -qE -- "$(template_re "$msg")" "$ROOT_DIR/deploy.sh" || fail "README message not in deploy.sh: $msg"
+			n=$((n + 1))
+		done < <(readme_messages "$section")
+		((n >= min)) || fail "$section: $n messages, expected at least $min"
+	done
+	assert_eq "$(template_re 'deployed <id> (<sha12>)')" 'deployed .* \(.*\)' "template_re"
+}
+
 # ---------- runner ----------
 
 # Run one case in a fresh bash process (so set -e applies) inside a fresh temp dir; report and count.

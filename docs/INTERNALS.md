@@ -2,8 +2,7 @@
 
 How `deploy.sh` works, for maintainers. The spec and rationale live in [PLAN.md](PLAN.md); this file describes the code as built. Operators should read the README instead.
 
-**Build status:** phases a–i are done: harness, sanity checks and lock, fetch and decide, build, switch, restart, rollback, commit and prune, recovery of interrupted deploys, operator modes (`--hold`, `--resume`, `--rollback`, `--status`, `--import-db`, `--db-baseline`), webhook alerts, the MySQL dump hook, and `install.sh` with the systemd units, examples and pinned data (§13). Still to come:
-- j: the README operator guide.
+**Build status:** phases a–j are done: harness, sanity checks and lock, fetch and decide, build, switch, restart, rollback, commit and prune, recovery of interrupted deploys, operator modes (`--hold`, `--resume`, `--rollback`, `--status`, `--import-db`, `--db-baseline`), webhook alerts, the MySQL dump hook, `install.sh` with the systemd units, examples and pinned data (§13), and the README operator guide (phase j). All planned phases are built; next is the staging-VM integration gate (PLAN §12).
 
 ## 1. Shape of the script
 
@@ -224,6 +223,7 @@ Every failure prints `mysql_dump_import: <what>` and returns 1; the deploy then 
 - **Fault injection:** `DIE_AT=<point>` kills the patched copy with SIGKILL at a fault point; `FAIL_AT=<point>` makes it fail there.
 - **install.sh tests** (`t_install_*`) patch a copy (`make_install`): `PREFIX=` → `$CASE_DIR/root`, `TRUSTED_UID=0` → the test uid, and the same `test_hook` as deploy.sh; fake root comes from the `id` stub. App roots live under `$CASE_DIR/srv`. Refusals must leave the filesystem unchanged (`fs_snapshot`), with no `useradd` or `chown` call.
 - **DB hook tests** (`t_db_*`, `t_import_db_*`) source the real hook. A fake `df` (free space) or a slow fake `mysql` (crash mid-import) goes in the fixture's `node/bin`, which is first on the step's PATH, so no extra stubs are needed.
+- **README test** (`t_readme_consistency`) keeps the operator guide honest: every `deploy.sh <p> --<mode>` in it must be a real mode and all 9 modes must appear; every message quoted in the alerts and held-reasons tables (column 2, `<placeholder>` = `.*`) must match one line of deploy.sh, with a minimum row count per table.
 - **Recovery tests** (`t_recover_*`) kill at each fault point, check the next run converges, then require a further run to change nothing (`assert_noop_rerun` compares a snapshot of state, link, releases, refs and restarts). Double crashes arm a second `DIE_AT` in the recovery run. Group kills start deploy.sh under `setsid` and kill the whole process group (plus the hook's own group), like the unit's control-group kill.
 
 Point names used so far:
