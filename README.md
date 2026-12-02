@@ -208,7 +208,7 @@ Order matters: no step may race a running deploy.
 
 ## Exit codes
 
-`deploy.sh`: 0 ok, skipped, or busy tick; 1 refusal or failure; 64 usage error or bad project name; 75 busy (a manual mode found another run holding the lock). `install.sh`: 0 ok, 1 failure, 64 usage.
+`deploy.sh`: 0 ok, skipped, or busy tick; 1 refusal or failure; 64 usage error or bad project name; 75 busy (a manual mode found another run holding the lock). Busy right after you killed a manual run means its build or hook may still be running: it keeps the lock until it finishes or `STEP_TIMEOUT` kills it, and the next run then recovers. Under the timer, systemd kills it at once. `install.sh`: 0 ok, 1 failure, 64 usage.
 
 ## Downtime, honestly
 

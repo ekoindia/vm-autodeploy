@@ -237,7 +237,7 @@ Flow for `--tick` / `--deploy` / `--force`:
      - working dir is staging or its `APP_SUBDIR`, which must exist and resolve inside staging;
      - exported env: `PROJECT APP_ROOT STATE_DIR RELEASE_DIR NEW_SHA NEW_ID OLD_SHA OLD_ID`. `RELEASE_DIR` is the staging dir during `build` and `releases/<id>` for hooks.
    - **Containment:** each step runs as `setsid timeout -k 10 $STEP_TIMEOUT …`, so `$!` is its own process group. After the step, the whole group is killed. That reaps background children a step left behind, which would otherwise keep the inherited lock and touch staging. If live (non-zombie) members remain 5s later, the step has failed.
-   - **If `deploy.sh` itself is killed outside systemd:** a surviving child keeps the lock, so nothing can overlap it, and it dies at its timeout. That costs only liveness, and the stale-lock warning shows it. Timer runs are contained by systemd's cgroup. A descendant that `setsid`s out on its own is out of scope.
+   - **If `deploy.sh` itself is killed outside systemd:** a surviving child keeps the lock, so nothing can overlap it, and it dies at its timeout. That costs only liveness, and the stale-lock warning shows it. Timer runs are contained by systemd's cgroup. A descendant that `setsid`s out on its own, or that closes its inherited fds while staying alive (releasing the lock early), is out of scope: a step must not daemonize anything. The shipped DB hook does neither (the `mysql` client keeps its fds and its process group).
    - **Shared links:**
      - each entry `p` links `releases/…/p` → `$APP_ROOT/shared/p`;
      - the source must exist and resolve strictly inside `shared/`;
