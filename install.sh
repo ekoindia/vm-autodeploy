@@ -15,6 +15,7 @@ OPT_DIR=$PREFIX/opt/vm-autodeploy
 ETC_DIR=$PREFIX/etc/vm-autodeploy
 UNIT_DIR=$PREFIX/etc/systemd/system
 NODE_DIR=$PREFIX/opt/node
+BIN_DIR=$PREFIX/usr/local/bin
 TMP=
 
 # Print <msg> to stderr and exit with <code>.
@@ -64,19 +65,36 @@ real_dir_or_absent() {
 	if [[ -L "$1" ]] || [[ -e "$1" && ! -d "$1" ]]; then die 1 "$1 is not a real dir (symlink or file)"; fi
 }
 
-# Install or upgrade the tool: scripts, hooks, pins, known_hosts, units; then reload systemd.
+# Print the nearest existing ancestor of <path> (the path itself if it exists).
+existing_ancestor() {
+	local anc=$1
+	while [[ ! -e "$anc" && ! -L "$anc" ]]; do anc=$(dirname "$anc"); done
+	printf '%s\n' "$anc"
+}
+
+# Install or upgrade the tool: scripts, hooks, pins, known_hosts, units, the vm-autodeploy command link; then reload
+# systemd. The link path is checked before any change: absent → created, already our link → kept, else refused.
 tool_cmd() {
-	local hook unit
+	local hook unit cli="$OPT_DIR/vm-autodeploy" link="$BIN_DIR/vm-autodeploy"
+	check_trusted_path "$(existing_ancestor "$BIN_DIR")"
+	if [[ -L "$link" ]]; then
+		[[ "$(readlink -- "$link")" == "$cli" ]] || die 1 "$link is a symlink to somewhere else; remove it, then rerun"
+	elif [[ -e "$link" ]]; then
+		die 1 "$link exists and is not our link; remove it, then rerun"
+	fi
 	make_root_dir "$OPT_DIR/hooks"
 	make_root_dir "$ETC_DIR/keys"
 	make_root_dir "$UNIT_DIR"
 	put_file "$SRC/deploy.sh" "$OPT_DIR/deploy.sh" 755
+	put_file "$SRC/vm-autodeploy" "$cli" 755
 	for hook in "$SRC"/hooks/*.sh; do put_file "$hook" "$OPT_DIR/hooks/${hook##*/}" 644; done
 	put_file "$SRC/node-versions.sha256" "$OPT_DIR/node-versions.sha256" 644
 	put_file "$SRC/known_hosts" "$ETC_DIR/known_hosts" 644
 	for unit in vm-autodeploy@.service vm-autodeploy@.timer; do put_file "$SRC/systemd/$unit" "$UNIT_DIR/$unit" 644; done
+	make_root_dir "$BIN_DIR"
+	[[ -L "$link" ]] || ln -s -- "$cli" "$link" # no -f: never follows or replaces anything
 	systemctl daemon-reload
-	echo "installed vm-autodeploy to $OPT_DIR"
+	echo "installed vm-autodeploy to $OPT_DIR (command: $link)"
 }
 
 # Download, verify and unpack Node <ver> to /opt/node/<ver>; the dir appears only after a full extraction.

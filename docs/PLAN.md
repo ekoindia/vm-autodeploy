@@ -63,6 +63,7 @@ Per project, as needed:
   | `LIVE_LINK` (e.g. `/srv/apps/myapi`) | root-owned static symlink → `<APP_ROOT>/current` | units never change |
   | `<APP_ROOT>/current` | `deploy-<p>` symlink, swapped atomically | |
 
+- **Operator CLI** (`vm-autodeploy`, §8): runs as root but only dispatches. It runs `deploy.sh` as `deploy-<p>` (`sudo -n -H -u`), writes manual-run output to journald with `logger` and reads journald with fixed matches. It never sources a conf or reads a project's state.
 - `deploy.sh` refuses to run if:
   - it's running as root
   - the conf, or any of its parent dirs up to `/`, is a symlink, isn't root-owned, or is group/world-writable. The path is checked as written, without resolving it, and before the conf is sourced. All conf keys are unset first, so the caller's environment can't fill in a missing key.
@@ -79,6 +80,7 @@ Per project, as needed:
 
 ```
 /opt/vm-autodeploy/deploy.sh
+/opt/vm-autodeploy/vm-autodeploy              # operator CLI (§8); /usr/local/bin/vm-autodeploy links to it
 /opt/vm-autodeploy/hooks/                     # optional hook helpers (e.g. mysql-dump-import.sh)
 /opt/vm-autodeploy/node-versions.sha256       # pinned checksums of Node tarballs
 /etc/vm-autodeploy/<p>.conf
@@ -320,6 +322,17 @@ Flow for `--tick` / `--deploy` / `--force`:
 
 **`--db-baseline <sha>`:** the argument must be 7–40 lowercase hex (else usage, 64) and resolve to a commit in `repo.git` (else exit 1; deploy once so it's fetched), because the hook diffs against it. Writes `db_imported=<full sha>`. No HOLD change, no alert.
 
+**Operator CLI (`vm-autodeploy`):** a second script for people, run as root (`sudo vm-autodeploy <command>`). It only dispatches; deploy.sh stays the only code that reads confs and state, and still never runs as root.
+- Commands: `list`; `status|deploy|redeploy|force|resume|import-db <p>`; `deploy|redeploy --all`; `rollback <p> [id]`; `hold <p> [reason]`; `db-baseline <p> <sha>`; `logs <p> [-f] [-n N] [--since TIME]`; `help` (no arguments: help, exit 64).
+- Projects are the `/etc/vm-autodeploy/*.conf` names (sorted; names that don't match `^[a-z0-9][a-z0-9-]*$` are skipped with a WARN). No projects → "no projects configured", exit 0.
+- Before running anything for `<p>`: root (else exit 1), a valid name (else 64), the conf exists, and `deploy-<p>` exists, isn't uid 0 and shares its uid with no other project's deploy user (else exit 1; in `--all` and `list` that project fails and the rest go on). Account isolation beyond that (e.g. groups) is a prerequisite that `install.sh project` sets up.
+- It exports a fixed `PATH` and `LC_ALL=C`, so a sudoers grant can't pick which `sudo`, `journalctl` or `logger` root runs.
+- A mode runs as `sudo -n -H -u deploy-<p> -- deploy.sh <p> --<mode> [args]` (sudo resets the environment and sets the target's groups). Output (stdout+stderr) is copied line by line to the CLI's stdout and to `logger -t vm-autodeploy@<p>`. The copy ignores SIGPIPE and write errors, and bash waits for every pipeline member, so a failing logger or closed terminal never kills a deploy; a capture failure only WARNs. The exit code is deploy.sh's. The tag is a convenience, not an authenticated audit trail.
+- `--all` runs projects sequentially and never stops early. Exit 1 if any failed, else 75 if any was busy, else 0. `ENABLED` only gates the timer, so `--all` includes disabled projects.
+- `list` runs `deploy.sh <p> --summary` under `timeout -k 5 30` and treats the output as untrusted: at most 1024 bytes (read through `head -c 1025`), no NUL, exactly one newline as the last byte, full match of `SUMMARY_RE`. Anything else, or a non-zero exit, is an `error` row; raw output is never shown. Columns: project, timer state (`systemctl is-active`), enabled, held, live, last result, its UTC time. Exit 1 if any row is an error.
+- `logs` runs `journalctl -o short-iso -n <N, default 200> [-f] [--since=<T>] _SYSTEMD_UNIT=vm-autodeploy@<p>.service + SYSLOG_IDENTIFIER=vm-autodeploy@<p>`. Only `-f`, `-n 1..100000` and `--since` (`^[0-9A-Za-z][0-9A-Za-z :.+-]{0,39}$`) are accepted, once each; anything else is a usage error, so input can never become another option or match.
+- Whoever may run it can deploy every project and read every project's logs.
+
 **Alerts:** every alert line is masked (§4 patterns) before it reaches stderr, journald and the webhook. With `ALERT_WEBHOOK_FILE`, POST `{"text":"[LEVEL] <host> <p>: <msg>"}` with `curl -q -s -m 5 -K -` (URL on stdin, never in argv or logs). The file must hold exactly one newline-terminated `http(s)://` URL with no quotes, backslashes, spaces or control characters, else "webhook skipped". The body escapes `\`, `"` and every control byte (`\u00XX`), byte-wise. Failures are logged and non-fatal. With no webhook, alerts go to journald only. Levels: INFO = deployed or `--hold`, WARN = build/fetch failure or rollback, CRIT = HOLD. HOLD re-alerts at most hourly; the CRIT sent when a deploy holds counts as that hour's alert.
 
 **Downtime, honestly:**
@@ -406,8 +419,11 @@ Unit examples (`systemd/examples/`), all with `User=svc-<p>`, `Restart=on-failur
 
 ```
 deploy.sh                 # the tool, one file (target ~1,000 lines)
+vm-autodeploy             # operator CLI (§8), root, dispatch only
 install.sh                # root, idempotent. Install the tool + units, add a project:
-                          #   install.sh tool              → /opt/vm-autodeploy (incl. hooks/), units, known_hosts
+                          #   install.sh tool              → /opt/vm-autodeploy (incl. hooks/ and the CLI), units, known_hosts,
+                          #                                  /usr/local/bin/vm-autodeploy link (absent → created, ours → kept,
+                          #                                  anything else → refused before any change)
                           #   install.sh node <ver>        → /opt/node/<ver>, sha256 checked against the installed node-versions.sha256
                           #                                  (run `tool` first)
                           #   install.sh project <p> --app-root <dir>
@@ -424,7 +440,7 @@ systemd/vm-autodeploy@.timer
 systemd/examples/{my-api@.service,my-service.service,my-backend.service}
 examples/{api-two-instances,single-build,monorepo-package}.conf
 test/test.sh              # assert-based, stubs on PATH, temp git repo; no framework. Exit 0 pass, 1 fail, 77 prereqs missing
-test/stubs/{sudo,systemctl,curl,mysql,mysqldump,npm,logger,id,ssh,useradd,getent,chown,stat}  # + _lib.sh (call log, per-call .seq outcomes); npm also records its cwd; chown records owners that stat reports
+test/stubs/{sudo,systemctl,curl,mysql,mysqldump,npm,logger,id,ssh,useradd,getent,chown,stat,journalctl}  # + _lib.sh (call log, per-call .seq outcomes); npm also records its cwd; chown records owners that stat reports
 README.md                 # operate: status, logs, deploy now, rollback, HOLD/resume, DB restore, add project
 LICENSE                   # MIT
 ```
@@ -452,6 +468,7 @@ Cases:
 16. help: no arguments → help + 64, `--help` → 0
 17. `--redeploy`: unchanged, rejected tip and outside-`WATCH_PATHS` tips restart without a build; a new commit deploys; restart or health failure → CRIT, no HOLD, later units untouched, a later commit still deploys; killed mid-restart → nothing to reconcile; mixed live state or nothing deployed → refused; held → nothing; busy → 75
 18. `last_result` for every outcome (incl. an interrupted build recovered later); a failed write is non-fatal; `--status` shows it with its age; `--summary` matches its grammar for initialized, uninitialized, held, invalid and unreadable state
+19. operator CLI: help and usage; root required; bad names; deploy-user identity checks; one project (sudo argv, terminal + journald copy, exit codes 0/1/75); failing logger or terminal doesn't change the exit code; `--all` aggregates busy and failed; no projects; `list` rows, timer state, `SUMMARY_RE` identical in both scripts, hostile `--summary` output → `error`; `logs` fixed matches and option allowlist; install link created, kept, refused
 
 Coverage limits of the unprivileged suite:
 - It can't create a root-owned conf, so "root-owned conf accepted" is exercised only through root-owned ancestors (`/`, `/home`) and the staging-VM run.

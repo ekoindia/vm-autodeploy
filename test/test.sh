@@ -73,7 +73,7 @@ setup_case() {
 	export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 	export PATH="$STUBS_DIR:$PATH"
 	local stub
-	for stub in sudo systemctl curl mysql mysqldump npm logger id ssh useradd getent chown stat; do
+	for stub in sudo systemctl curl mysql mysqldump npm logger id ssh useradd getent chown stat journalctl; do
 		[[ "$(command -v "$stub")" == "$STUBS_DIR/$stub" ]] || fail "stub $stub not on PATH; refusing to run real commands"
 	done
 	mkdir -p "$STUB_STATE" "$APP_ROOT/shared" "$ETC" "$CASE_DIR/node/bin"
@@ -3208,7 +3208,7 @@ make_install() {
 	local src="$CASE_DIR/src"
 	[[ -f "$ROOT_DIR/install.sh" ]] || fail "make_install: $ROOT_DIR/install.sh not found"
 	mkdir -p "$src" "$CASE_DIR/root" "$CASE_DIR/srv" "$CASE_DIR/tmpdir"
-	cp -R "$ROOT_DIR"/{deploy.sh,hooks,systemd,examples,known_hosts,node-versions.sha256} "$src/"
+	cp -R "$ROOT_DIR"/{deploy.sh,vm-autodeploy,hooks,systemd,examples,known_hosts,node-versions.sha256} "$src/"
 	# shellcheck disable=SC2016 # $1 and $$ are meant literally in the patched hook
 	sed -e "s|^PREFIX=\$|PREFIX=$CASE_DIR/root|" \
 		-e "s|^TRUSTED_UID=0\$|TRUSTED_UID=$TEST_UID|" \
@@ -3578,6 +3578,10 @@ t_readme_consistency() {
 	for mode in "${modes[@]}"; do
 		grep -qE -- "deploy\.sh [a-z<>-]+ $mode([^a-z-]|\$)" "$readme" || fail "mode $mode is not documented in README"
 	done
+	for mode in list status deploy redeploy force rollback hold resume import-db db-baseline logs; do
+		grep -qE -- "vm-autodeploy $mode( |\`|\$)" "$readme" || fail "CLI command $mode is not documented in README"
+		grep -qE -- "^  $mode( |\$)" <("$BASH" "$ROOT_DIR/vm-autodeploy" help) || fail "CLI help lacks $mode"
+	done
 	for entry in "## Logs and alerts:10" "## When a project is held:12"; do
 		section=${entry%:*} min=${entry##*:} n=0
 		while IFS= read -r msg; do
@@ -3911,6 +3915,309 @@ t_summary_grammar() {
 	chmod 644 "$APP_ROOT/state/deployed" "$APP_ROOT/state/last_poll"
 	echo "1 restart-failed ${a:0:12}" >"$APP_ROOT/state/last_result"
 	assert_summary "summary v1 enabled=yes held=yes live=invalid result=restart-failed result_at=1 result_ref=${a:0:12} last_poll=invalid"
+}
+
+# ---------- phase l: vm-autodeploy operator CLI ----------
+
+# Copy vm-autodeploy (and deploy.sh, via make_deploy) into the case dir with seams patched: fixture conf dir, the
+# patched deploy.sh, the test user as root, the stub PATH. Seeds deploy-<p> passwd lines (distinct uids) for <p>...
+make_cli() {
+	local dst="$CASE_DIR/vm-autodeploy" p uid=$((TEST_UID + 10))
+	make_deploy
+	chmod 755 "$CASE_DIR/deploy.sh"
+	sed -e "s|^ETC_DIR=/etc/vm-autodeploy\$|ETC_DIR=$ETC|" \
+		-e "s|^DEPLOY_SH=/opt/vm-autodeploy/deploy.sh\$|DEPLOY_SH=$CASE_DIR/deploy.sh|" \
+		-e "s|^ROOT_UID=0\$|ROOT_UID=$TEST_UID|" \
+		-e "s|^SAFE_PATH=/usr/local/sbin:.*\$|SAFE_PATH=$PATH|" \
+		"$ROOT_DIR/vm-autodeploy" >"$dst"
+	grep -qx "ETC_DIR=$ETC" "$dst" || fail "make_cli: ETC_DIR seam not patched"
+	grep -qx "DEPLOY_SH=$CASE_DIR/deploy.sh" "$dst" || fail "make_cli: DEPLOY_SH seam not patched"
+	grep -qx "ROOT_UID=$TEST_UID" "$dst" || fail "make_cli: ROOT_UID seam not patched"
+	grep -qx "SAFE_PATH=$PATH" "$dst" || fail "make_cli: SAFE_PATH seam not patched"
+	for p in "$@"; do
+		printf 'deploy-%s:x:%d:%d::/nonexistent:/usr/sbin/nologin\n' "$p" "$uid" "$uid" >>"$STUB_STATE/passwd"
+		uid=$((uid + 1))
+	done
+}
+
+# Run the patched vm-autodeploy with the given args.
+run_cli() { run "$BASH" "$CASE_DIR/vm-autodeploy" "$@"; }
+
+# Write $ETC/two.conf: the base conf (from test.conf) for a second project with its own app root, plus extra lines.
+write_conf_two() {
+	mkdir -p "$CASE_DIR/app2/shared"
+	sed -e "s|^APP_ROOT=.*|APP_ROOT=$CASE_DIR/app2|" -e '/^: >/d' "$ETC/test.conf" >"$ETC/two.conf"
+	printf '%s\n' "$@" >>"$ETC/two.conf"
+	chmod 640 "$ETC/two.conf"
+}
+
+# Point the CLI copy's DEPLOY_SH at a fake that prints $CASE_DIR/payload and exits with $CASE_DIR/payload.rc.
+fake_summary() {
+	printf '#!/usr/bin/env bash\ncat %q\nexit "$(cat %q)"\n' "$CASE_DIR/payload" "$CASE_DIR/payload.rc" >"$CASE_DIR/fake.sh"
+	chmod 755 "$CASE_DIR/fake.sh"
+	sed -i "s|^DEPLOY_SH=.*|DEPLOY_SH=$CASE_DIR/fake.sh|" "$CASE_DIR/vm-autodeploy"
+}
+
+# Take hold_lock again in the same case (its FIFO and marker are left behind by the previous one).
+rehold_lock() {
+	rm -f "$CASE_DIR/release" "$CASE_DIR/locked"
+	hold_lock
+}
+
+t_cli_help() {
+	make_cli
+	run_cli
+	assert_rc 64
+	"$BASH" "$CASE_DIR/vm-autodeploy" >"$CASE_DIR/help.out" 2>/dev/null || true
+	assert_grep "$CASE_DIR/help.out" '^usage: sudo vm-autodeploy'
+	assert_grep "$CASE_DIR/help.out" '^  redeploy <project>\|--all '
+	assert_grep "$CASE_DIR/help.out" '^  logs <project>'
+	local args
+	for args in help -h --help; do
+		run_cli "$args"
+		assert_rc 0
+	done
+	for args in bogus deploy "deploy a b" "list x" "status" "rollback a b c" "db-baseline a" "logs"; do
+		# shellcheck disable=SC2086 # word splitting intended
+		run_cli $args
+		[[ "$RC" == 64 ]] || fail "args [$args]: expected 64, got $RC"
+	done
+}
+
+t_cli_requires_root() {
+	write_conf
+	make_cli test
+	sed -i 's/^ROOT_UID=.*/ROOT_UID=4000000/' "$CASE_DIR/vm-autodeploy"
+	local args
+	for args in list "deploy test" "deploy --all" "status test" "logs test"; do
+		# shellcheck disable=SC2086 # word splitting intended
+		run_cli $args
+		[[ "$RC" == 1 ]] || fail "args [$args]: expected 1, got $RC"
+		assert_grep "$OUT" 'run as root'
+	done
+	assert_no_grep "$STUB_LOG" '^(sudo|journalctl) '
+	run_cli help
+	assert_rc 0
+}
+
+t_cli_bad_project() {
+	write_conf
+	make_cli test
+	local name
+	for name in Bad ../x 'a b' 'test;id' --all; do
+		run_cli status "$name"
+		[[ "$RC" == 64 ]] || fail "name [$name]: expected 64, got $RC"
+	done
+	run_cli deploy missing
+	assert_rc 1
+	assert_grep "$OUT" 'no conf'
+	assert_no_grep "$STUB_LOG" '^sudo '
+}
+
+t_cli_deploy_user_checks() {
+	write_conf
+	write_conf_two
+	make_cli
+	run_cli deploy test
+	assert_rc 1
+	assert_grep "$OUT" 'deploy-test does not exist'
+	echo 'deploy-test:x:0:0::/x:/usr/sbin/nologin' >"$STUB_STATE/passwd"
+	run_cli deploy test
+	assert_rc 1
+	assert_grep "$OUT" 'uid 0'
+	printf 'deploy-test:x:5000:5000::/x:/bin/false\ndeploy-two:x:5000:5000::/y:/bin/false\n' >"$STUB_STATE/passwd"
+	run_cli deploy test
+	assert_rc 1
+	assert_grep "$OUT" 'shares uid 5000 with deploy-two'
+	assert_no_grep "$STUB_LOG" '^sudo '
+}
+
+t_cli_deploy_one() {
+	write_conf
+	make_cli test
+	run_cli deploy test
+	assert_rc 0
+	assert_grep "$OUT" '^decide: deploy '
+	assert_grep "$STUB_LOG" "^sudo -n -H -u deploy-test -- $CASE_DIR/deploy.sh test --deploy\$"
+	assert_grep "$STUB_STATE/journal.log" '^vm-autodeploy@test: decide: deploy '
+	assert_file "$APP_ROOT/state/deployed"
+	run_cli redeploy test
+	assert_rc 0
+	assert_grep "$STUB_STATE/journal.log" '^vm-autodeploy@test: decide: restart '
+	run_cli hold test db work
+	assert_rc 0
+	assert_eq "$(state HOLD)" "db work"
+	run_cli status test
+	assert_rc 0
+	assert_grep "$OUT" '^held: db work$'
+	run_cli resume test
+	assert_rc 0
+	hold_lock
+	run_cli deploy test
+	assert_rc 75
+	release_lock
+	write_conf 'build() { exit 3; }'
+	origin_commit app.js v2 >/dev/null
+	run_cli deploy test
+	assert_rc 1
+}
+
+t_cli_logger_fails() {
+	write_conf
+	make_cli test
+	touch "$STUB_STATE/logger_stdin_fail"
+	run_cli deploy test
+	assert_rc 0
+	assert_grep "$OUT" '^decide: deploy '
+	assert_grep "$OUT" 'WARN output capture failed \(copy rc [01], logger rc 1\)'
+	assert_file "$APP_ROOT/state/deployed"
+}
+
+t_cli_terminal_fails() {
+	write_conf
+	make_cli test
+	RC=0
+	"$BASH" "$CASE_DIR/vm-autodeploy" deploy test >/dev/full 2>"$OUT" || RC=$?
+	assert_rc 0
+	assert_grep "$OUT" 'WARN output capture failed \(copy rc 1, logger rc 0\)'
+	assert_grep "$STUB_STATE/journal.log" '^vm-autodeploy@test: decide: deploy '
+	assert_file "$APP_ROOT/state/deployed"
+}
+
+t_cli_deploy_all_aggregates() {
+	write_conf
+	write_conf_two
+	make_cli test two
+	run_cli deploy --all
+	assert_rc 0
+	assert_grep "$OUT" '^== test ==$'
+	assert_grep "$OUT" '^== two ==$'
+	assert_grep "$OUT" '^test: ok$'
+	assert_grep "$OUT" '^two: ok$'
+	hold_lock
+	run_cli redeploy --all
+	assert_rc 75
+	assert_grep "$OUT" '^test: busy$'
+	assert_grep "$OUT" '^two: ok$'
+	release_lock
+	write_conf_two 'build() { exit 3; }'
+	origin_commit app.js v2 >/dev/null
+	rehold_lock
+	run_cli deploy --all
+	assert_rc 1
+	assert_grep "$OUT" '^test: busy$'
+	assert_grep "$OUT" '^two: failed \(rc 1\)$'
+	release_lock
+}
+
+t_cli_no_projects() {
+	make_cli
+	run_cli list
+	assert_rc 0
+	assert_grep "$OUT" '^no projects configured$'
+	run_cli deploy --all
+	assert_rc 0
+	assert_grep "$OUT" '^no projects configured$'
+	touch "$ETC/Bad_name.conf"
+	run_cli list
+	assert_rc 0
+	assert_grep "$OUT" 'WARN skipping .*Bad_name\.conf'
+}
+
+t_cli_list() {
+	write_conf
+	write_conf_two ENABLED=no
+	make_cli test two
+	assert_eq "$(sed -n "s/^SUMMARY_RE='\(.*\)'\$/\1/p" "$ROOT_DIR/vm-autodeploy")" "$(summary_re)" "SUMMARY_RE copies"
+	echo active >"$STUB_STATE/active.vm-autodeploy@test.timer"
+	run_cli list
+	assert_rc 0
+	assert_grep "$OUT" '^PROJECT +TIMER +ENABLED +HELD +LIVE +LAST-RESULT +WHEN$'
+	assert_grep "$OUT" '^test +active +yes +no +- +- +-$'
+	assert_grep "$OUT" '^two +\? +no +no +- +- +-$'
+	run_cli deploy test
+	run_cli list
+	assert_rc 0
+	assert_grep "$OUT" "^test +active +yes +no +$(state deployed) +deployed +[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}Z\$"
+	local valid='summary v1 enabled=yes held=no live=- result=- result_at=- result_ref=- last_poll=-' n
+	fake_summary
+	echo 0 >"$CASE_DIR/payload.rc"
+	for n in 1 2 3 4 5; do
+		case "$n" in
+		1) printf '%s\033[31mEVIL\n' "$valid" ;;
+		2) printf '%s held=yes EVIL\n' "$valid" ;;
+		3) printf '%s\n\n' "$valid" ;;
+		4) printf '%s' "$valid" ;;
+		5) printf '%sEVIL\0\n' "$valid" ;;
+		esac >"$CASE_DIR/payload"
+		run_cli list
+		assert_rc 1
+		assert_grep "$OUT" '^test .*error \(bad summary\)'
+		assert_no_grep "$OUT" 'EVIL'
+	done
+	{
+		printf '%s\n' "$valid"
+		head -c 2000 /dev/zero | tr '\0' x
+	} >"$CASE_DIR/payload"
+	run_cli list
+	assert_rc 1
+	assert_grep "$OUT" '^test .*error \('
+	printf '%s\n' "$valid" >"$CASE_DIR/payload"
+	echo 1 >"$CASE_DIR/payload.rc"
+	run_cli list
+	assert_rc 1
+	assert_grep "$OUT" '^test .*error \(rc 1\)'
+}
+
+t_cli_logs() {
+	write_conf
+	make_cli test
+	local matches='_SYSTEMD_UNIT=vm-autodeploy@test\.service \+ SYSLOG_IDENTIFIER=vm-autodeploy@test'
+	run_cli logs test
+	assert_rc 0
+	assert_grep "$STUB_LOG" "^journalctl -o short-iso -n 200 $matches\$"
+	run_cli logs test -f -n 50 --since '2026-12-01 10:00'
+	assert_rc 0
+	assert_grep "$STUB_LOG" "^journalctl -o short-iso -n 50 -f --since=2026-12-01 10:00 $matches\$"
+	local args
+	for args in "-o json" "--file x" "--directory /" "_PID=1" "+" "-n" "-n 0" "-n 100001" "-n abc" "-f -f" \
+		"-n 5 -n 6" "--since" "--since -x" "--since=today"; do
+		: >"$STUB_LOG"
+		# shellcheck disable=SC2086 # word splitting intended
+		run_cli logs test $args
+		[[ "$RC" == 64 ]] || fail "logs [$args]: expected 64, got $RC"
+		assert_no_grep "$STUB_LOG" '^journalctl '
+	done
+}
+
+t_install_cli_link() {
+	make_install
+	local r="$CASE_DIR/root" link="$CASE_DIR/root/usr/local/bin/vm-autodeploy"
+	run_install tool
+	assert_rc 0
+	assert_eq "$(stat -c %a "$r/opt/vm-autodeploy/vm-autodeploy")" 755
+	cmp -s "$r/opt/vm-autodeploy/vm-autodeploy" "$CASE_DIR/src/vm-autodeploy" || fail "CLI not installed"
+	assert_eq "$(readlink "$link")" "$r/opt/vm-autodeploy/vm-autodeploy"
+	run_install tool
+	assert_rc 0
+	assert_eq "$(readlink "$link")" "$r/opt/vm-autodeploy/vm-autodeploy"
+	rm "$r/opt/vm-autodeploy/vm-autodeploy"
+	run_install tool
+	assert_rc 0
+	assert_file "$r/opt/vm-autodeploy/vm-autodeploy"
+	rm "$link"
+	ln -s /bin/true "$link"
+	assert_install_refused 'symlink to somewhere else' tool
+	rm "$link"
+	echo x >"$link"
+	assert_install_refused 'not our link' tool
+	rm "$link"
+	mkdir "$link"
+	assert_install_refused 'not our link' tool
+	rmdir "$link"
+	chmod 775 "$r/usr/local"
+	assert_install_refused 'writable' tool
+	chmod 755 "$r/usr/local"
 }
 
 # ---------- runner ----------

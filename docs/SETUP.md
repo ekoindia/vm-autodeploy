@@ -26,6 +26,8 @@ sudo ./install.sh node v22.23.5     # any version pinned in node-versions.sha256
 
 ```
 /opt/vm-autodeploy/deploy.sh                  root:root 755
+/opt/vm-autodeploy/vm-autodeploy              root:root 755   operator CLI (README, "The vm-autodeploy command")
+/usr/local/bin/vm-autodeploy                  symlink → /opt/vm-autodeploy/vm-autodeploy
 /opt/vm-autodeploy/hooks/                     root:root 755 (optional helpers)
 /opt/vm-autodeploy/node-versions.sha256       root:root 644   pinned Node tarball checksums
 /etc/vm-autodeploy/known_hosts                root:root 644   pinned GitHub SSH host keys
@@ -35,7 +37,7 @@ sudo ./install.sh node v22.23.5     # any version pinned in node-versions.sha256
 /etc/systemd/system/vm-autodeploy@.timer      OnCalendar=minutely, Persistent=false
 ```
 
-It refuses (exit 1, nothing created) if a parent of these dirs is a symlink, isn't root-owned, or is group/world-writable. `deploy.sh` applies the same rule to its conf at every run.
+It refuses (exit 1, nothing created) if a parent of these dirs is a symlink, isn't root-owned, or is group/world-writable, or if `/usr/local/bin/vm-autodeploy` exists and isn't a link to `/opt/vm-autodeploy/vm-autodeploy` (remove it and rerun). `deploy.sh` applies the same rule to its conf at every run.
 
 `install.sh node <ver>` needs `tool` first: it reads the installed pins, downloads the official tarball from nodejs.org over HTTPS, checks its sha256 and unpacks it to `/opt/node/<ver>`. An unpinned version is refused without downloading; add its line from `https://nodejs.org/dist/<ver>/SHASUMS256.txt` to `node-versions.sha256` and rerun `tool`. The SHASUMS file's GPG signature isn't checked (gpg isn't a stock dependency).
 
@@ -127,7 +129,7 @@ Stop and disable the unit first, then delete `APP_ROOT/state/unit.<unit>`. Other
 
 ## 4. Day-to-day
 
-Operating a project (status, logs, alerts, deploy, hold and resume, rollback, DB recovery, removing a project) is in the [README](../README.md), the operator guide.
+Operating a project (status, logs, alerts, deploy, hold and resume, rollback, DB recovery, removing a project) is in the [README](../README.md), the operator guide. Day to day, `sudo vm-autodeploy list` shows every project at once, and `sudo vm-autodeploy logs <p> -f` follows one.
 
 ## 5. Running the tests
 
@@ -136,7 +138,7 @@ The suite needs Linux: bash ≥ 5, GNU coreutils, util-linux `flock` and `setsid
 ```bash
 bash test/test.sh                  # all cases (~5 min)
 bash test/test.sh first_deploy_ok  # one case (function name without t_)
-shellcheck -x deploy.sh install.sh hooks/mysql-dump-import.sh test/test.sh test/stubs/_lib.sh test/stubs/{sudo,systemctl,curl,mysql,mysqldump,npm,logger,id,ssh,useradd,getent,chown,stat}
+shellcheck -x deploy.sh install.sh vm-autodeploy hooks/mysql-dump-import.sh test/test.sh test/stubs/_lib.sh test/stubs/{sudo,systemctl,curl,mysql,mysqldump,npm,logger,id,ssh,useradd,getent,chown,stat,journalctl}
 ```
 
 Exit codes: 0 all passed, 1 any failure, 77 prerequisites missing.

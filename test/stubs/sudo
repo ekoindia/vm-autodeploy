@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
-# Stub sudo: log the call, drop -n, run the rest as the current user.
+# Stub sudo: log the call, drop -n, -H, -u <user> and --, run the rest as the current user.
 # shellcheck source=SCRIPTDIR/_lib.sh
 source "$(dirname "$0")/_lib.sh"
 log_call "$@"
-[[ "${1:-}" == -n ]] && shift
+while (($#)); do
+	case "$1" in
+	-n | -H) shift ;;
+	-u) shift 2 ;;
+	--)
+		shift
+		break
+		;;
+	*) break ;;
+	esac
+done
 exec "$@"

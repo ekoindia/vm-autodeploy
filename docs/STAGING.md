@@ -260,14 +260,22 @@ The tool commit must include the `--no-tablespaces` backup fix; without it, also
 - [ ] Back out: `--rollback <old id>`, then `--resume`. No DB-newer WARN: `db_imported` is still v4, which the old release contains.
 - [ ] Push the removal, then `--deploy` → deployed.
 
-## 10. Teardown
+## 10. Operator CLI (`vm-autodeploy`)
+
+- [ ] `vm-autodeploy` → the help text, exit 64. `vm-autodeploy list` as your normal user → `vm-autodeploy: run as root (sudo vm-autodeploy ...)`, exit 1.
+- [ ] `sudo vm-autodeploy list` → one `demo-api` row: `TIMER inactive`, `ENABLED yes`, `HELD no`, `LIVE` = the `deployed:` id in `st`, `LAST-RESULT deployed` and a UTC time that matches the last deploy.
+- [ ] Note the PIDs (`systemctl show -p MainPID --value demo-api@1.service demo-api@2.service`). With nothing pushed, `sudo vm-autodeploy redeploy demo-api` → `decide: restart (up to date at <sha12>)` and `[INFO] <host> demo-api: restarted <id> (nothing new to deploy)`. Both PIDs changed, `ids` still prints the same id twice, and `list` shows `restarted`.
+- [ ] `sudo vm-autodeploy logs demo-api -n 100` shows that manual run (identifier `vm-autodeploy@demo-api`) and the step 5 timer runs (unit `vm-autodeploy@demo-api.service`), and no other unit's lines (the `+` match is an OR of exactly those two). `sudo vm-autodeploy logs demo-api -o json` → usage, exit 64.
+- [ ] Busy: push `slow-build` containing `60`, `poll_now; sudo systemctl start --no-block vm-autodeploy@demo-api.service`, `wait_for 120 phase_is building`, then `sudo vm-autodeploy deploy --all` → `demo-api: busy`, exit 75. `wait_for 300 phase_is done`, push the removal, then `sudo vm-autodeploy deploy --all` → `demo-api: ok`, exit 0.
+
+## 11. Teardown
 
 - [ ] Run the README's "Removing a project" for `demo-api`, step by step (it also removes `shared/` with the backups).
 - [ ] `sudo mysql -e "DROP DATABASE demo_api; DROP USER 'demo_api'@'127.0.0.1'"`.
 - [ ] Remove the nginx site and `/etc/demo-api/`, then reload nginx. Delete the deploy key and the throwaway repo on GitHub.
 - [ ] `getent passwd deploy-demo-api svc-demo-api` → empty. `/srv/vm-autodeploy/demo-api` and `/etc/sudoers.d/vm-autodeploy-demo-api` are gone.
 
-## 11. Record
+## 12. Record
 
 In the private runbook, record:
 - the date and the tool commit;

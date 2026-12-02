@@ -10,13 +10,44 @@ A per-project systemd timer polls the branch. When the branch tip changes, it bu
 
 This README is the operator guide. Installing and adding a project in full detail: [docs/SETUP.md](docs/SETUP.md). The examples use project `my-api`, app root `/srv/vm-autodeploy/my-api`, units `my-api@1.service` and `my-api@2.service`.
 
-**Running commands.** `deploy.sh` refuses to run as root; it runs as the project's deploy user. Throughout this guide, `deploy.sh my-api <mode>` means:
+**Running commands.** There are two ways:
+- **`sudo vm-autodeploy <command>`**, the operator command ([below](#the-vm-autodeploy-command)). It lists projects, runs any project or all of them, and shows logs. It runs as root but only dispatches: it runs `deploy.sh` as each project's deploy user and reads journald, and never reads a conf or a project's state itself.
+- **`deploy.sh`** directly. It refuses to run as root; it runs as the project's deploy user. Throughout this guide, `deploy.sh my-api <mode>` means:
 
-```bash
-sudo -u deploy-my-api /opt/vm-autodeploy/deploy.sh my-api <mode>
+  ```bash
+  sudo -u deploy-my-api /opt/vm-autodeploy/deploy.sh my-api <mode>
+  ```
+
+Every `deploy.sh my-api --<mode>` below has a `sudo vm-autodeploy <mode> my-api` equivalent. Editing confs, `install.sh` and `systemctl` need root.
+
+## The `vm-autodeploy` command
+
+Installed by `install.sh tool` as `/usr/local/bin/vm-autodeploy`. `vm-autodeploy` alone prints its help.
+
+| Task | Command |
+|---|---|
+| Every project: timer, enabled, held, live release, last result and when | `sudo vm-autodeploy list` |
+| One project's full state | `sudo vm-autodeploy status my-api` |
+| Deploy now if the branch moved | `sudo vm-autodeploy deploy my-api`, or every project: `sudo vm-autodeploy deploy --all` |
+| Deploy if the branch moved, else restart the live release | `sudo vm-autodeploy redeploy my-api`, or `sudo vm-autodeploy redeploy --all` |
+| Rebuild and redeploy the same commit | `sudo vm-autodeploy force my-api` |
+| Roll back | `sudo vm-autodeploy rollback my-api [id]` |
+| Pause / un-pause | `sudo vm-autodeploy hold my-api "reason"` / `sudo vm-autodeploy resume my-api` |
+| DB hook | `sudo vm-autodeploy import-db my-api`, `sudo vm-autodeploy db-baseline my-api <sha>` |
+| Logs of timer **and** manual runs | `sudo vm-autodeploy logs my-api [-f] [-n N] [--since TIME]` (default: last 200 lines) |
+
+```
+$ sudo vm-autodeploy list
+PROJECT                  TIMER    ENABLED HELD LIVE                               LAST-RESULT    WHEN
+my-api                   active   yes     no   89abcdef0123-20261202T091000-c3d4  deployed       2026-12-02 09:10Z
+my-worker                inactive no      yes  0123456789ab-20261201T101500-a1b2  restart-failed 2026-12-01 10:20Z
 ```
 
-Editing confs, `install.sh` and `systemctl` need root.
+- **Projects** are the `/etc/vm-autodeploy/<name>.conf` files. `list` reads each project's `deploy.sh --summary` (without the lock, so a row can be mid-deploy inconsistent). `LAST-RESULT` is the last recorded deployment outcome ([`last_result`](#reading---status)); `WHEN` is in UTC. A row reads `error (deploy user)`, `error (rc N)` or `error (bad summary)` when that project couldn't be read; `list` then exits 1.
+- **No duplicate runs:** every run of a project, timer or manual, takes the project's lock. A manual run that finds it held waits 5 s, then gives up with exit 75 ("busy"); a timer run that finds it held exits 0 and the next tick retries.
+- **`--all`** runs the projects one after another, prints `== <name> ==` before each and a result line per project at the end (`ok`, `busy`, `failed (rc N)`). A busy or failing project doesn't stop the others. Exit 1 if any failed, else 75 if any was busy, else 0. `ENABLED=no` only stops the timer, so `--all` includes those projects; held projects report `held` and do nothing.
+- **Logs:** manual runs print to the terminal and also go to journald with the tag `vm-autodeploy@<name>`; timer runs log under the unit `vm-autodeploy@<name>.service`. `logs` shows both, and accepts only `-f`, `-n` (1–100000) and `--since`. The tag is a convenience, not an audit trail: any local process can log under it.
+- **Who may run it:** root, or whoever a sudoers grant lets run it. It can deploy every project and read every project's logs. It refuses a project whose deploy user is missing, has uid 0 or shares its uid with another project's deploy user. It sets its own `PATH`.
 
 ## Quick reference
 
@@ -83,6 +114,7 @@ A value of `-` means absent; `invalid` or `unreadable` means a damaged state fil
 
 ## Logs and alerts
 
+- `sudo vm-autodeploy logs my-api`: timer runs and manual runs made with `vm-autodeploy` (add `-f` to follow).
 - `journalctl -u vm-autodeploy@my-api`: every timer run. Each run logs a `decide:` line (`decide: deploy <sha12> (new commit)` or `decide: skip (up to date at <sha12>)`), and build or hook output, masked for common secret patterns.
 - `journalctl -t vm-autodeploy`: alerts only, from every project.
 - **Webhook:** set `ALERT_WEBHOOK_FILE` in the conf to a file holding exactly one `https://…` incoming-webhook URL and a final newline, owned by `deploy-my-api` mode 600 (or `root:deploy-my-api` 640), not a symlink. Never put the URL in the conf itself. Alerts arrive as `[LEVEL] <host> my-api: <message>`.
@@ -220,7 +252,7 @@ Order matters: no step may race a running deploy.
 
 ## Exit codes
 
-`deploy.sh`: 0 ok, skipped, or busy tick; 1 refusal or failure; 64 usage error or bad project name; 75 busy (a manual mode found another run holding the lock). Busy right after you killed a manual run means its build or hook may still be running: it keeps the lock until it finishes or `STEP_TIMEOUT` kills it, and the next run then recovers. Under the timer, systemd kills it at once. `install.sh`: 0 ok, 1 failure, 64 usage.
+`deploy.sh`: 0 ok, skipped, or busy tick; 1 refusal or failure; 64 usage error or bad project name; 75 busy (a manual mode found another run holding the lock). Busy right after you killed a manual run means its build or hook may still be running: it keeps the lock until it finishes or `STEP_TIMEOUT` kills it, and the next run then recovers. Under the timer, systemd kills it at once. `vm-autodeploy`: deploy.sh's code for a single project; for `--all`, 1 if any project failed, else 75 if any was busy, else 0; `list` 1 if any row is an error; 64 usage. `install.sh`: 0 ok, 1 failure, 64 usage.
 
 ## Downtime, honestly
 

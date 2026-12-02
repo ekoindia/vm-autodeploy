@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Stub journalctl: log argv only.
+# shellcheck source=SCRIPTDIR/_lib.sh
+source "$(dirname "$0")/_lib.sh"
+log_call "$@"

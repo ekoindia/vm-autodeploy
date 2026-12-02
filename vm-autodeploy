@@ -1,0 +1,340 @@
+#!/usr/bin/env bash
+# vm-autodeploy: operator front-end for deploy.sh. Run as root (sudo). Spec: docs/PLAN.md §8 "Operator CLI".
+# It only dispatches: it lists /etc/vm-autodeploy/*.conf names, runs deploy.sh as each project's deploy user
+# (sudo -u deploy-<p>) and reads journald. It never sources a conf or reads a project's state itself.
+# Exit: 0 ok; 1 failure or refusal; 64 usage; 75 busy (a project's lock was held); otherwise deploy.sh's code.
+set -Eeuo pipefail
+umask 077
+
+# Fixed on purpose: the test suite patches these lines in a copy; the installed tool has no override.
+ETC_DIR=/etc/vm-autodeploy
+DEPLOY_SH=/opt/vm-autodeploy/deploy.sh
+ROOT_UID=0
+SAFE_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# A sudoers grant must not let the caller pick which sudo, journalctl or logger root runs.
+export PATH=$SAFE_PATH LC_ALL=C
+NAME_RE='^[a-z0-9][a-z0-9-]*$' # deploy.sh's rule, minus a leading - (no option look-alikes)
+SINCE_RE='^[0-9A-Za-z][0-9A-Za-z :.+-]{0,39}$'
+# Byte-identical copy of deploy.sh's SUMMARY_RE (a test compares them).
+SUMMARY_RE='^summary v1 enabled=(yes|no) held=(yes|no) live=(-|invalid|unreadable|[0-9a-f]{12}-[0-9]{8}T[0-9]{6}-[0-9a-f]{4}) (result=(deployed|restarted|restart-failed|build-failed|refused|rolled-back|held|manual-rollback) result_at=[0-9]{1,12} result_ref=(-|[0-9a-f]{12}|[0-9a-f]{12}-[0-9]{8}T[0-9]{6}-[0-9a-f]{4})|result=(-|invalid|unreadable) result_at=- result_ref=-) last_poll=(-|invalid|unreadable|[0-9]{1,12})$'
+TMP=
+
+# Print a message to stderr (never fails, so a closed stderr can't change an exit code).
+log() { printf '%s\n' "$*" >&2 || true; }
+
+# Print a message and exit with <code>.
+die() {
+	local code=$1
+	shift
+	log "vm-autodeploy: $*"
+	exit "$code"
+}
+
+# Print the help text to stdout.
+show_help() {
+	cat <<'EOF'
+usage: sudo vm-autodeploy <command> [args]
+
+Operate vm-autodeploy projects. Runs as root, and runs deploy.sh as each project's deploy user.
+
+Commands:
+  list                         every configured project: timer, enabled, held, live release, last result and when
+  status <project>             the project's full state (deploy.sh --status)
+  deploy <project>|--all       deploy if the branch moved
+  redeploy <project>|--all     deploy if the branch moved, else restart the live release (no rebuild)
+  force <project>              rebuild and deploy the branch tip even if unchanged or rejected
+  rollback <project> [id]      make release <id> (default: previous) live; leaves the project held
+  hold <project> [reason]      pause deploys
+  resume <project>             un-pause deploys
+  import-db <project>          run the DB dump hook for the current release (stays held)
+  db-baseline <project> <sha>  record which commit the DB matches
+  logs <project> [-f] [-n N] [--since TIME]
+                               timer and manual runs from journald (default: the last 200 lines)
+  help                         this text
+
+Projects are the /etc/vm-autodeploy/<project>.conf files. Manual runs print to the terminal and go to journald
+too (tag vm-autodeploy@<project>). --all runs the projects one after another; a busy project is skipped.
+
+Exit: 0 ok; 1 failure; 64 usage; 75 busy (another run held a project's lock).
+EOF
+}
+
+# Print usage and exit 64.
+usage() {
+	log "usage: sudo vm-autodeploy list | logs <project> [-f] [-n N] [--since TIME] |"
+	log "       deploy|redeploy <project>|--all | status|force|resume|import-db <project> |"
+	log "       rollback <project> [id] | hold <project> [reason...] | db-baseline <project> <sha> | help"
+	exit 64
+}
+
+# Exit 1 unless running as root.
+require_root() { [[ "$(id -u)" == "$ROOT_UID" ]] || die 1 "run as root (sudo vm-autodeploy ...)"; }
+
+# Print the configured project names (one per conf file), sorted; skip names deploy.sh would refuse, with a WARN.
+projects() {
+	local conf name
+	shopt -s nullglob
+	for conf in "$ETC_DIR"/*.conf; do
+		name=${conf##*/}
+		name=${name%.conf}
+		if [[ "$name" =~ $NAME_RE ]]; then
+			printf '%s\n' "$name"
+		else
+			log "WARN skipping ${conf//[^A-Za-z0-9\/._-]/?}: not a valid project name"
+		fi
+	done
+}
+
+# Print the uid of <user>; status 1 when the user doesn't exist.
+user_uid() {
+	local line uid
+	line=$(getent passwd "$1") || return 1
+	IFS=: read -r _ _ uid _ <<<"$line"
+	[[ "$uid" =~ ^[0-9]+$ ]] || return 1
+	printf '%s\n' "$uid"
+}
+
+# Status 0 if <p> is a configured project whose deploy user exists, isn't uid 0 and shares its uid with no other
+# project's deploy user; otherwise log why and return 1. Group memberships are install.sh's job (PLAN §8).
+check_project() {
+	local p=$1 uid other other_uid
+	[[ -f "$ETC_DIR/$p.conf" ]] || { log "$p: no conf $ETC_DIR/$p.conf" && return 1; }
+	uid=$(user_uid "deploy-$p") || { log "$p: user deploy-$p does not exist" && return 1; }
+	[[ "$uid" != 0 ]] || { log "$p: deploy-$p has uid 0; refusing" && return 1; }
+	while read -r other; do
+		[[ "$other" != "$p" ]] || continue
+		other_uid=$(user_uid "deploy-$other") || continue
+		[[ "$other_uid" != "$uid" ]] || { log "$p: deploy-$p shares uid $uid with deploy-$other; refusing" && return 1; }
+	done < <(projects 2>/dev/null)
+}
+
+# Exit 64 unless <p> is a valid project name, then exit 1 unless check_project passes.
+require_project() {
+	[[ "$1" =~ $NAME_RE ]] || die 64 "invalid project name (allowed: a-z 0-9 -)"
+	check_project "$1" || exit 1
+}
+
+# Copy stdin line by line to fd 4 (the terminal) and to stdout (the logger pipe). SIGPIPE is ignored and write errors
+# only set the status, so a dead logger or a closed terminal never stops the copy, and the deploy upstream never gets
+# SIGPIPE. (Not tee: it reopens its file arguments, which truncates a stderr redirected to a file.)
+fan_out() {
+	local line rc=0
+	trap '' PIPE
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		printf '%s\n' "$line" >&4 2>/dev/null || rc=1
+		printf '%s\n' "$line" 2>/dev/null || rc=1
+	done
+	return "$rc"
+}
+
+# Run `deploy.sh <p> <mode> [args]` as deploy-<p>. Its output (stdout and stderr) goes to our stdout and to journald
+# (tag vm-autodeploy@<p>); bash waits for every pipeline member. Returns deploy.sh's exit code; a capture failure
+# only warns.
+run_mode() {
+	local p=$1 statuses
+	shift
+	exec 4>&1
+	set +e
+	sudo -n -H -u "deploy-$p" -- "$DEPLOY_SH" "$p" "$@" 2>&1 4>&- | fan_out | logger -t "vm-autodeploy@$p" 4>&-
+	statuses=("${PIPESTATUS[@]}")
+	set -e
+	exec 4>&-
+	if ((statuses[1] != 0 || statuses[2] != 0)); then
+		log "WARN output capture failed (copy rc ${statuses[1]}, logger rc ${statuses[2]})"
+	fi
+	return "${statuses[0]}"
+}
+
+# Run <mode> for one project and exit with deploy.sh's code.
+one_cmd() {
+	local p=$1 rc=0
+	shift
+	require_project "$p"
+	run_mode "$p" "$@" || rc=$?
+	exit "$rc"
+}
+
+# Run <mode> for every project in turn; print a per-project result table. Exit 1 if any failed, else 75 if any was
+# busy, else 0. ponytail: sequential; parallel runs would interleave output, add only if builds get slow.
+all_cmd() {
+	local mode=$1 p rc any_fail=0 any_busy=0 names results=()
+	mapfile -t names < <(projects)
+	if ((${#names[@]} == 0)); then
+		echo "no projects configured"
+		return 0
+	fi
+	for p in "${names[@]}"; do
+		printf '== %s ==\n' "$p"
+		rc=0
+		if check_project "$p"; then run_mode "$p" "$mode" || rc=$?; else rc=1; fi
+		case "$rc" in
+		0) results+=("$p: ok") ;;
+		75) results+=("$p: busy") any_busy=1 ;;
+		*) results+=("$p: failed (rc $rc)") any_fail=1 ;;
+		esac
+	done
+	echo
+	printf '%s\n' "${results[@]}"
+	((any_fail == 0)) || return 1
+	((any_busy == 0)) || return 75
+}
+
+# Status 0 if <file> holds exactly one newline-terminated line of at most 1024 bytes, no NUL, matching SUMMARY_RE.
+valid_summary() {
+	local file=$1 size line
+	size=$(wc -c <"$file")
+	((size <= 1024)) || return 1
+	(($(tr -d '\0' <"$file" | wc -c) == size)) || return 1
+	(($(tr -cd '\n' <"$file" | wc -c) == 1)) || return 1
+	[[ -z "$(tail -c 1 "$file")" ]] || return 1
+	IFS= read -r line <"$file"
+	[[ "$line" =~ $SUMMARY_RE ]]
+}
+
+# Print the timer state of <p>: active, inactive or ?.
+timer_state() {
+	local state
+	state=$(systemctl is-active "vm-autodeploy@$1.timer" 2>/dev/null || true)
+	case "$state" in
+	active | inactive) echo "$state" ;;
+	*) echo '?' ;;
+	esac
+}
+
+# list: one row per project from `deploy.sh <p> --summary` (as deploy-<p>, 30s timeout). The summary is untrusted:
+# only a line that passes valid_summary is parsed, and raw output is never shown. Exit 1 if any row is an error.
+list_cmd() {
+	local p names statuses line enabled held live result at when errors=0
+	local fmt='%-24s %-8s %-7s %-4s %-34s %-14s %s\n'
+	mapfile -t names < <(projects)
+	if ((${#names[@]} == 0)); then
+		echo "no projects configured"
+		return 0
+	fi
+	TMP=$(mktemp)
+	trap 'rm -f -- "$TMP"' EXIT
+	# shellcheck disable=SC2059 # fmt is a fixed format string
+	printf "$fmt" PROJECT TIMER ENABLED HELD LIVE LAST-RESULT WHEN
+	for p in "${names[@]}"; do
+		if ! check_project "$p"; then
+			# shellcheck disable=SC2059
+			printf "$fmt" "$p" "$(timer_state "$p")" - - - "error (deploy user)" -
+			errors=1
+			continue
+		fi
+		set +e
+		timeout -k 5 30 sudo -n -H -u "deploy-$p" -- "$DEPLOY_SH" "$p" --summary 2>/dev/null | head -c 1025 >"$TMP"
+		statuses=("${PIPESTATUS[@]}")
+		set -e
+		if ((statuses[0] != 0)) || ! valid_summary "$TMP"; then
+			result="error (bad summary)"
+			((statuses[0] == 0)) || result="error (rc ${statuses[0]})"
+			# shellcheck disable=SC2059
+			printf "$fmt" "$p" "$(timer_state "$p")" - - - "$result" -
+			errors=1
+			continue
+		fi
+		IFS= read -r line <"$TMP"
+		read -r _ _ enabled held live result at _ _ <<<"$line"
+		enabled=${enabled#enabled=} held=${held#held=} live=${live#live=} result=${result#result=} at=${at#result_at=}
+		when=-
+		if [[ "$at" != - ]]; then when=$(date -u -d "@$((10#$at))" '+%Y-%m-%d %H:%MZ'); fi
+		# shellcheck disable=SC2059
+		printf "$fmt" "$p" "$(timer_state "$p")" "$enabled" "$held" "$live" "$result" "$when"
+	done
+	((errors == 0))
+}
+
+# logs <p> [-f] [-n N] [--since TIME]: journald entries of the project's timer runs (unit) or manual runs (tag).
+# Only these options are accepted, so the caller can't change journalctl's input, output or matches.
+logs_cmd() {
+	local p=$1 follow='' lines='' since='' args
+	shift
+	while (($#)); do
+		case "$1" in
+		-f)
+			[[ -z "$follow" ]] || usage
+			follow=-f
+			;;
+		-n)
+			if [[ -n "$lines" || $# -lt 2 ]] || ! [[ "$2" =~ ^[1-9][0-9]{0,5}$ ]] || ((10#$2 > 100000)); then usage; fi
+			lines=$((10#$2))
+			shift
+			;;
+		--since)
+			if [[ -n "$since" || $# -lt 2 ]] || ! [[ "$2" =~ $SINCE_RE ]]; then usage; fi
+			since=$2
+			shift
+			;;
+		*) usage ;;
+		esac
+		shift
+	done
+	args=(-o short-iso -n "${lines:-200}")
+	[[ -z "$follow" ]] || args+=(-f)
+	[[ -z "$since" ]] || args+=("--since=$since")
+	exec journalctl "${args[@]}" "_SYSTEMD_UNIT=vm-autodeploy@$p.service" + "SYSLOG_IDENTIFIER=vm-autodeploy@$p"
+}
+
+# Parse the command line and dispatch.
+main() {
+	local cmd
+	if (($# == 0)); then
+		show_help
+		exit 64
+	fi
+	cmd=$1
+	shift
+	case "$cmd" in
+	-h | --help | help)
+		show_help
+		exit 0
+		;;
+	list)
+		(($# == 0)) || usage
+		require_root
+		list_cmd
+		;;
+	logs)
+		(($# >= 1)) || usage
+		require_root
+		require_project "$1"
+		logs_cmd "$@"
+		;;
+	deploy | redeploy)
+		(($# == 1)) || usage
+		require_root
+		if [[ "$1" == --all ]]; then all_cmd "--$cmd"; else one_cmd "$1" "--$cmd"; fi
+		;;
+	status)
+		(($# == 1)) || usage
+		require_root
+		require_project "$1"
+		exec sudo -n -H -u "deploy-$1" -- "$DEPLOY_SH" "$1" --status
+		;;
+	force | resume | import-db)
+		(($# == 1)) || usage
+		require_root
+		one_cmd "$1" "--$cmd"
+		;;
+	rollback)
+		(($# == 1 || $# == 2)) || usage
+		require_root
+		one_cmd "$1" --rollback "${@:2}"
+		;;
+	hold)
+		(($# >= 1)) || usage
+		require_root
+		one_cmd "$1" --hold "${@:2}"
+		;;
+	db-baseline)
+		(($# == 2)) || usage
+		require_root
+		one_cmd "$1" --db-baseline "$2"
+		;;
+	*) usage ;;
+	esac
+}
+
+main "$@"

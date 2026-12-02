@@ -1,8 +1,8 @@
 # vm-autodeploy internals
 
-How `deploy.sh` works, for maintainers. The spec and rationale live in [PLAN.md](PLAN.md); this file describes the code as built. Operators should read the README instead.
+How `deploy.sh`, `vm-autodeploy` (§14) and `install.sh` (§13) work, for maintainers. The spec and rationale live in [PLAN.md](PLAN.md); this file describes the code as built. Operators should read the README instead.
 
-**Build status:** phases a–j are done: harness, sanity checks and lock, fetch and decide, build, switch, restart, rollback, commit and prune, recovery of interrupted deploys, operator modes (`--hold`, `--resume`, `--rollback`, `--status`, `--import-db`, `--db-baseline`), webhook alerts, the MySQL dump hook, `install.sh` with the systemd units, examples and pinned data (§13), the README operator guide (phase j), and the operator additions of phase k (`--help`, `--redeploy`, `--summary`, `state/last_result`). All planned phases are built; next is the staging-VM integration gate (PLAN §12).
+**Build status:** phases a–l are done: harness, sanity checks and lock, fetch and decide, build, switch, restart, rollback, commit and prune, recovery of interrupted deploys, operator modes (`--hold`, `--resume`, `--rollback`, `--status`, `--import-db`, `--db-baseline`), webhook alerts, the MySQL dump hook, `install.sh` with the systemd units, examples and pinned data (§13), the README operator guide (phase j), and the operator additions of phase k (`--help`, `--redeploy`, `--summary`, `state/last_result`) and the operator CLI `vm-autodeploy` (phase l, §14). All planned phases are built; next is the staging-VM integration gate (PLAN §12).
 
 ## 1. Shape of the script
 
@@ -219,7 +219,11 @@ Every failure prints `mysql_dump_import: <what>` and returns 1; the deploy then 
 ## 12. Tests
 
 - **Runner:** `test/test.sh` runs each `t_*` case in a fresh `bash` process and a fresh dir under `test/tmp/`.
-- **Stubs:** `test/stubs/` shadow `sudo systemctl curl mysql mysqldump npm logger id ssh useradd getent chown stat`, and a case aborts unless every one of them is a stub.
+- **Stubs:** `test/stubs/` shadow `sudo systemctl curl mysql mysqldump npm logger id ssh useradd getent chown stat journalctl`, and a case aborts unless every one of them is a stub.
+  - `sudo` drops `-n`, `-H`, `-u <user>` and `--`, then runs the rest as the test user;
+  - `logger -t <tag>` with no message reads stdin into `journal.log` as `<tag>: <line>` (`logger_stdin_fail` makes it exit 1 unread); with a message it appends the message;
+  - `systemctl is-active <unit>` prints `$STUB_STATE/active.<unit>` (exit 0) or exits 3;
+  - `journalctl` only logs its argv.
 - **How stubs decide outcomes:**
   - `*.seq` files script per-call results;
   - `systemctl` records which release a unit runs (`running.<u>`). Its `F` mode means the restart took effect but the command still reported failure;
@@ -229,7 +233,8 @@ Every failure prints `mysql_dump_import: <what>` and returns 1; the deploy then 
 - **Fault injection:** `DIE_AT=<point>` kills the patched copy with SIGKILL at a fault point; `FAIL_AT=<point>` makes it fail there.
 - **install.sh tests** (`t_install_*`) patch a copy (`make_install`): `PREFIX=` → `$CASE_DIR/root`, `TRUSTED_UID=0` → the test uid, and the same `test_hook` as deploy.sh; fake root comes from the `id` stub. App roots live under `$CASE_DIR/srv`. Refusals must leave the filesystem unchanged (`fs_snapshot`), with no `useradd` or `chown` call.
 - **DB hook tests** (`t_db_*`, `t_import_db_*`) source the real hook. A fake `df` (free space) or a slow fake `mysql` (crash mid-import) goes in the fixture's `node/bin`, which is first on the step's PATH, so no extra stubs are needed.
-- **README test** (`t_readme_consistency`) keeps the operator guide honest: every `deploy.sh <p> --<mode>` in it must be a real mode and all 11 modes must appear; every message quoted in the alerts and held-reasons tables (column 2, `<placeholder>` = `.*`) must match one line of deploy.sh, with a minimum row count per table.
+- **CLI tests** (`t_cli_*`) patch a copy (`make_cli`): `ETC_DIR` → the fixture, `DEPLOY_SH` → the patched deploy.sh copy, `ROOT_UID` → the test uid, `SAFE_PATH` → the stub PATH; `make_cli <p>…` seeds distinct `deploy-<p>` passwd lines. `write_conf_two` adds a second project with its own app root; `fake_summary` swaps deploy.sh for a script printing a chosen `--summary` payload and exit code.
+- **README test** (`t_readme_consistency`) keeps the operator guide honest: every `deploy.sh <p> --<mode>` in it must be a real mode and all 11 modes must appear; every CLI command must appear as `vm-autodeploy <command>` and in the CLI's help; every message quoted in the alerts and held-reasons tables (column 2, `<placeholder>` = `.*`) must match one line of deploy.sh, with a minimum row count per table.
 - **Recovery tests** (`t_recover_*`) kill at each fault point, check the next run converges, then require a further run to change nothing (`assert_noop_rerun` compares a snapshot of state, link, releases, refs and restarts). Double crashes arm a second `DIE_AT` in the recovery run. Group kills start deploy.sh under `setsid` and kill the whole process group (plus the hook's own group), like the unit's control-group kill.
 
 Point names used so far:
@@ -248,7 +253,7 @@ Root-only installer, one file (~270 lines), run from a checkout (`SRC` = its own
 
 | Command | Does |
 |---|---|
-| `tool` | `make_root_dir` for `/opt/vm-autodeploy/hooks`, `/etc/vm-autodeploy/keys`, `/etc/systemd/system`; `put_file` deploy.sh (755), hooks, `node-versions.sha256`, `known_hosts`, both units (644); `systemctl daemon-reload`. Rerun = upgrade |
+| `tool` | first, before any change: trust-check the nearest existing ancestor of `/usr/local/bin`, and inspect `/usr/local/bin/vm-autodeploy` (absent → create later; a symlink whose target is exactly `/opt/vm-autodeploy/vm-autodeploy`, even dangling → keep; anything else → exit 1). Then `make_root_dir` for `/opt/vm-autodeploy/hooks`, `/etc/vm-autodeploy/keys`, `/etc/systemd/system`; `put_file` deploy.sh and vm-autodeploy (755), hooks, `node-versions.sha256`, `known_hosts`, both units (644); `make_root_dir /usr/local/bin` and, if absent, `ln -s` (no `-f`, so nothing is followed or replaced); `systemctl daemon-reload`. Rerun = upgrade |
 | `node <vX.Y.Z>` | arch from `uname -m` (x64/arm64); pin read from the **installed** `node-versions.sha256` (missing → "run install.sh tool first"; no line → "not pinned", no download); `/opt/node/<ver>` present → done; curl to a `mktemp -d` (removed on exit), `sha256sum` must match, `rm -rf` any stale `.<ver>.tmp`, extract there with `--no-same-owner --strip-components=1`, `mv -T` into place. The dir only appears after a full extraction, so it is the completion marker |
 | `project <p> --app-root <dir>` | see below |
 
@@ -270,3 +275,23 @@ Root-only installer, one file (~270 lines), run from a checkout (`SRC` = its own
 9. Prints the manual steps: edit the conf, the sudoers line for `visudo`, the LIVE_LINK, shared paths, first deploy, enabling the timer.
 
 **Units:** `vm-autodeploy@.service` (oneshot, `User=deploy-%i`, `ExecStart=… %i --tick`, `TimeoutStartSec=60min` = `MAX_BUDGET`, `KillMode=control-group`, no `NoNewPrivileges` because sudo needs setuid) and `vm-autodeploy@.timer` (minutely, not persistent). `t_units_static` keeps `TimeoutStartSec` equal to `MAX_BUDGET`; `t_examples_valid` runs every example conf through deploy.sh's validator; `t_pinned_data` checks `known_hosts` against GitHub's documented fingerprints and that every Node version the examples name is pinned for x64 and arm64.
+
+## 14. vm-autodeploy (operator CLI)
+
+One bash file (~330 lines), run as root. It **only dispatches**: it never sources a conf or reads `state/`, so deploy.sh stays the only code that parses project state, and deploy.sh still never runs as root.
+
+**Test seams** (fixed lines, patched only in the suite's copy): `ETC_DIR=/etc/vm-autodeploy`, `DEPLOY_SH=/opt/vm-autodeploy/deploy.sh`, `ROOT_UID=0`, `SAFE_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`. At startup it exports `PATH=$SAFE_PATH` and `LC_ALL=C`.
+
+| Function | Does |
+|---|---|
+| `main` | argument shape first (64), then `require_root`, then the command |
+| `projects` | `$ETC_DIR/*.conf` names (`nullglob`, C-sorted), skipping names outside `^[a-z0-9][a-z0-9-]*$` with a WARN (the name is printed with unsafe characters as `?`) |
+| `check_project` | conf exists; `getent passwd deploy-<p>`: exists, uid ≠ 0, uid not shared with another project's `deploy-*` |
+| `require_project` | name regex (64), then `check_project` (1) |
+| `run_mode` | `sudo -n -H -u deploy-<p> -- $DEPLOY_SH <p> <mode> [args] 2>&1 \| fan_out \| logger -t vm-autodeploy@<p>`, with `set +e` and `PIPESTATUS` copied at once; returns deploy.sh's code, WARNs if the copy or logger failed |
+| `fan_out` | copies stdin line by line to fd 4 (a dup of the CLI's stdout, never reopened) and to stdout (the logger pipe), with SIGPIPE ignored and write errors only setting its status. Not `tee`: tee reopens its file arguments, which truncates a stderr redirected to a regular file |
+| `one_cmd` / `all_cmd` | one project → exit with its code; `--all` → every project in turn, `== <p> ==` headers, a result table, exit 1 > 75 > 0 |
+| `list_cmd` / `valid_summary` / `timer_state` | per project: `timeout -k 5 30 sudo … --summary 2>/dev/null \| head -c 1025` into a `mktemp` file; non-zero exit → `error (rc N)`; else ≤ 1024 bytes, no NUL, one newline as last byte, full `SUMMARY_RE` match, else `error (bad summary)`; parsed by field position after the match. `systemctl is-active` → `active`, `inactive` or `?` |
+| `logs_cmd` | allowlist `-f`, `-n 1..100000`, `--since <SINCE_RE>`, each once; `exec journalctl -o short-iso -n N [-f] [--since=T] _SYSTEMD_UNIT=vm-autodeploy@<p>.service + SYSLOG_IDENTIFIER=vm-autodeploy@<p>` |
+
+`SUMMARY_RE` is a byte-identical copy of deploy.sh's (`t_cli_list` compares them). `status` runs `exec sudo … --status` directly, without the journald copy (it changes nothing). Limits: `timeout` signals `sudo`, which relays it to deploy.sh; a `--summary` that ignores it is only bounded by `-k 5` on sudo. Group memberships of deploy users aren't checked (install.sh's job).
