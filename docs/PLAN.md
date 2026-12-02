@@ -333,7 +333,7 @@ Behavior (`mysql_dump_import [--force]`; any failure returns non-zero, which hol
   - otherwise `git diff --quiet db_imported NEW -- $DB_DUMP_DIR`: exit 0 → skip, 1 → import, error → HOLD
 - **File check before touching the DB:** each dump must resolve (`readlink -f`) to a regular file inside the release, so a repo symlink can't feed an outside file (e.g. a key) to mysql, whose error would echo it.
 - **Backup first:**
-  - `mysqldump --defaults-extra-file=$DB_CNF --single-transaction --routines --databases $DB_BACKUP_SCHEMAS | gzip` into `shared/db-backups/<UTC ts>-<rand>.sql.gz` (dir 700, file 600), written as `.partial.*` and renamed on success; a failed partial is removed at once, a crash leftover on the next run
+  - `mysqldump --defaults-extra-file=$DB_CNF --single-transaction --routines --events --databases $DB_BACKUP_SCHEMAS | gzip` into `shared/db-backups/<UTC ts>-<rand>.sql.gz` (dir 700, file 600); the file is fsynced before its rename and the dir after it, and a failed fsync fails the hook, so no import starts without a durable backup, written as `.partial.*` and renamed on success; a failed partial is removed at once, a crash leftover on the next run
   - keep the new backup plus the 2 newest others (by name; the new one is kept by name, never by sort position)
   - check that free space is at least twice the last backup's size, else HOLD
   - `--single-transaction` is only consistent for InnoDB; MyISAM tables get a warning in the docs

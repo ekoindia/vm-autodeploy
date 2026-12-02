@@ -43,8 +43,9 @@ _db_check_files() {
 	done
 }
 
-# Back up DB_BACKUP_SCHEMAS to shared/db-backups/<UTC ts>-<rand>.sql.gz (600), keeping it plus the 2 newest others.
-# Refuses when free space is under twice the last backup's size.
+# Back up DB_BACKUP_SCHEMAS (with routines and events) to shared/db-backups/<UTC ts>-<rand>.sql.gz (600), keeping it
+# plus the 2 newest others. The file and dir are fsynced before returning, so no import starts without a durable
+# backup. Refuses when free space is under twice the last backup's size.
 _db_backup() {
 	local dir="$APP_ROOT/shared/db-backups" schemas old=() last avail partial final i
 	read -ra schemas <<<"$DB_BACKUP_SCHEMAS"
@@ -58,13 +59,15 @@ _db_backup() {
 			_db_fail "not enough free space for a backup (needs twice the last backup, $last bytes)" || return
 	fi
 	partial=$(mktemp "$dir/.partial.XXXXXX") || _db_fail "cannot create a backup file" || return
-	if ! mysqldump --defaults-extra-file="$DB_CNF" --single-transaction --routines --databases "${schemas[@]}" |
+	if ! mysqldump --defaults-extra-file="$DB_CNF" --single-transaction --routines --events --databases "${schemas[@]}" |
 		gzip >"$partial"; then
 		rm -f -- "$partial"
 		_db_fail "backup failed (mysqldump or gzip)" || return
 	fi
+	sync -- "$partial" || _db_fail "cannot sync the backup file" || return
 	final="$dir/$(date -u +%Y%m%dT%H%M%SZ)-${partial##*.}.sql.gz"
 	mv -- "$partial" "$final" || _db_fail "cannot name the backup" || return
+	sync -- "$dir" || _db_fail "cannot sync the backup dir" || return
 	for ((i = 0; i < ${#old[@]} - 2; i++)); do rm -f -- "${old[$i]}"; done
 	echo "backed up ${schemas[*]} to db-backups/${final##*/}"
 }

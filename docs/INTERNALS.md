@@ -204,7 +204,7 @@ A sourced file defining `mysql_dump_import [--force]` and its `_db_*` helpers. I
 |---|---|
 | `_db_should_import` | 0 import, 1 skip (prints WARN "baseline unknown" or "skip: no dump changes since …"), 2 error. Strict `db_imported` read, then `git diff --quiet <base> NEW_SHA -- DB_DUMP_DIR` in `repo.git` |
 | `_db_check_files` | every dump `readlink -f`s to a regular file inside the release |
-| `_db_backup` | `shared/db-backups` (700), free space ≥ 2× the newest backup, `mysqldump … --databases … \| gzip` to `.partial.*` (removed on failure), rename to `<ts>-<mktemp suffix>.sql.gz`, keep it + the 2 newest older ones |
+| `_db_backup` | `shared/db-backups` (700), free space ≥ 2× the newest backup, `mysqldump --single-transaction --routines --events --databases … \| gzip` to `.partial.*` (removed on failure; a leftover is removed by the next backup), fsync the file, rename to `<ts>-<mktemp suffix>.sql.gz`, fsync the dir, keep it + the 2 newest older ones. A failed fsync fails the hook before any import, so no import ever starts without a durable backup |
 | `_db_import_files` | per file: optional `sed --sandbox` to `state/step.*`, then `mysql --defaults-extra-file=$DB_CNF <file` |
 | `_db_record` | `db_imported=NEW_SHA` (tmp, fsync, rename, dir fsync), only after every import |
 

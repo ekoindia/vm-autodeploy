@@ -2896,7 +2896,7 @@ t_db_changed_imports() {
 	new=$(origin_commit db/dumps/seed.sql "INSERT INTO a VALUES ('y');")
 	b=$(deploy_ok)
 	assert_eq "$(grep '^mysqldump' "$STUB_LOG")" \
-		"mysqldump --defaults-extra-file=$cnf --single-transaction --routines --databases my_db other_db"
+		"mysqldump --defaults-extra-file=$cnf --single-transaction --routines --events --databases my_db other_db"
 	assert_eq "$(grep '^mysql ' "$STUB_LOG")" "mysql --defaults-extra-file=$cnf"$'\n'"mysql --defaults-extra-file=$cnf"
 	assert_eq "$(<"$STUB_STATE/mysql.in")" \
 		"CREATE TABLE a (c varchar(9)) COLLATE utf8mb4_0900_ai_ci;"$'\n'"INSERT INTO a VALUES ('y');"
@@ -2960,6 +2960,47 @@ t_db_import_fails_holds() {
 	run_deploy test --deploy
 	assert_rc 0
 	assert_eq "$(calls '^mysql')" 0
+}
+
+# Put a fake sync first on the step PATH: logs "sync <args>" to the stub log, fails when its args match the ERE in
+# $STUB_STATE/sync_fail.
+fake_sync() {
+	cat >"$CASE_DIR/node/bin/sync" <<'SYNC'
+#!/bin/bash
+printf 'sync %s\n' "$*" >>"$STUB_LOG"
+if [[ -s "$STUB_STATE/sync_fail" ]] && grep -qE -f "$STUB_STATE/sync_fail" <<<"$*"; then exit 1; fi
+exit 0
+SYNC
+	chmod +x "$CASE_DIR/node/bin/sync"
+}
+
+t_db_backup_synced() {
+	db_origin
+	write_conf "$(db_conf)"
+	make_deploy
+	local a dir="$APP_ROOT/shared/db-backups" file_sync dir_sync import pattern
+	a=$(deploy_ok)
+	baseline_at "$a"
+	fake_sync
+	: >"$STUB_LOG"
+	origin_commit db/dumps/seed.sql "INSERT INTO a VALUES ('y');" >/dev/null
+	deploy_ok >/dev/null
+	file_sync=$(grep -nE "^sync -- $dir/\.partial\.[A-Za-z0-9]{6}\$" "$STUB_LOG" | head -n 1 | cut -d: -f1 || true)
+	dir_sync=$(grep -nE "^sync -- $dir\$" "$STUB_LOG" | head -n 1 | cut -d: -f1 || true)
+	import=$(grep -n '^mysql ' "$STUB_LOG" | head -n 1 | cut -d: -f1 || true)
+	[[ -n "$file_sync" && -n "$dir_sync" && -n "$import" ]] || fail "missing sync or import: $(<"$STUB_LOG")"
+	((file_sync < dir_sync && dir_sync < import)) || fail "backup not synced before import: $(<"$STUB_LOG")"
+	for pattern in '\.partial\.' 'db-backups$'; do
+		clear_hold
+		printf '%s\n' "$pattern" >"$STUB_STATE/sync_fail"
+		origin_commit db/dumps/seed.sql "INSERT INTO a VALUES ('$pattern');" >/dev/null
+		: >"$STUB_LOG"
+		run_deploy test --deploy
+		assert_rc 1
+		assert_held importing
+		assert_grep "$OUT" 'cannot sync the backup'
+		assert_eq "$(calls '^mysql ')" 0 "import after failed sync ($pattern)"
+	done
 }
 
 t_db_backup_fails_holds() {
