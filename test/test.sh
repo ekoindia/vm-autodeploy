@@ -347,15 +347,18 @@ assert_conf_ok() {
 	[[ "$RC" != 64 ]] || fail "conf [$*]: usage error: $(<"$OUT")"
 }
 
-# Hold state/.lock from a background subshell until release_lock (no child process keeps the fd).
+# Hold state/.lock from a background subshell until release_lock (no child process keeps the fd), or for at most
+# HOLD_LOCK_TIMEOUT seconds (default 60), so a case that dies before release_lock can't leave it blocked forever.
+# The FIFO is opened read-write on both ends: opening never blocks, and the read times out.
 hold_lock() {
 	mkdir -p "$APP_ROOT/state"
 	mkfifo "$CASE_DIR/release"
 	(
 		exec 8>"$APP_ROOT/state/.lock"
 		flock 8
+		exec 7<>"$CASE_DIR/release"
 		: >"$CASE_DIR/locked"
-		read -r _ <"$CASE_DIR/release"
+		read -r -t "${HOLD_LOCK_TIMEOUT:-60}" _ <&7 || true
 	) &
 	LOCK_HOLDER=$!
 	until [[ -e "$CASE_DIR/locked" ]]; do sleep 0.1; done
@@ -363,7 +366,7 @@ hold_lock() {
 
 # Release the lock taken by hold_lock.
 release_lock() {
-	echo >"$CASE_DIR/release"
+	echo 1<>"$CASE_DIR/release" # read-write open: never blocks, even if the holder already timed out
 	wait "$LOCK_HOLDER"
 }
 
@@ -564,6 +567,18 @@ t_init() {
 	run_deploy test --tick
 	assert_eq "$(stat -c %a "$APP_ROOT/state")" 750
 	assert_eq "$(git -C "$APP_ROOT/repo.git" rev-parse --is-bare-repository)" true
+}
+
+# A lock holder whose case never releases it (an assertion failed or the run was killed) gives up instead of
+# blocking forever on the FIFO and keeping the lock.
+t_hold_lock_times_out() {
+	local end=$((SECONDS + 10))
+	HOLD_LOCK_TIMEOUT=1 hold_lock
+	while kill -0 "$LOCK_HOLDER" 2>/dev/null; do
+		((SECONDS < end)) || { kill "$LOCK_HOLDER"; fail "lock holder still alive after its timeout"; }
+		sleep 0.2
+	done
+	flock -n "$APP_ROOT/state/.lock" true || fail "lock still held"
 }
 
 t_lock_busy() {
