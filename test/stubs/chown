@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Stub chown: log argv; record "<uid>\t<path>" per path in $STUB_STATE/owners (the stat stub reports it).
+# The user part of <user>[:<group>] is looked up in $STUB_STATE/passwd; root maps to the test uid (TRUSTED_UID).
+# Fails like the real one on an unknown user or a missing path. Never changes real ownership.
+# shellcheck source=SCRIPTDIR/_lib.sh
+source "$(dirname "$0")/_lib.sh"
+log_call "$@"
+args=()
+for arg in "$@"; do [[ "$arg" == -* ]] || args+=("$arg"); done
+user=${args[0]%%:*}
+if [[ "$user" == root ]]; then
+	uid=$(stat -c %u "$STUB_STATE")
+else
+	uid=$(sed -n "s/^$user:[^:]*:\([0-9]*\):.*/\1/p" "$STUB_STATE/passwd" 2>/dev/null)
+	[[ -n "$uid" ]] || {
+		echo "chown: invalid user: '${args[0]}'" >&2
+		exit 1
+	}
+fi
+for path in "${args[@]:1}"; do
+	[[ -e "$path" || -L "$path" ]] || {
+		echo "chown: cannot access '$path'" >&2
+		exit 1
+	}
+	printf '%s\t%s\n' "$uid" "$path" >>"$STUB_STATE/owners"
+done

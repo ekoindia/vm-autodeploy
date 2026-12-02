@@ -36,7 +36,7 @@ Goals:
 Always needed: bash, git, ssh client, curl, flock, timeout, logger, tar, sudo, systemd. Also used, all from the base system: coreutils (`readlink`, `mktemp`, `sync`, `stat`…), util-linux `setsid`, procps `pgrep`/`ps`, `sed`, `gzip`.
 
 Per project, as needed:
-- Node from `/opt/node/<ver>`: official tarball, checksum pinned in this repo
+- Node from `/opt/node/<ver>`: official tarball, checksum pinned in this repo. `install.sh node` fetches it with curl and checks it with `sha256sum` (coreutils); the SHASUMS file's GPG signature isn't checked (gpg isn't a stock dependency), so the pins are only as good as the HTTPS fetch that made them
 - npm (ships with Node)
 - `mysql` / `mysqldump` client: only for the optional DB-dump hook
 - a reverse proxy (e.g. nginx); not managed by this tool
@@ -111,7 +111,7 @@ The timer fires every minute. `deploy.sh --tick` returns at once unless `POLL_IN
 | `BRANCH` | ✓ | | e.g. `dev` (staging) / `main` (production) |
 | `APP_ROOT` | ✓ | | e.g. `/srv/vm-autodeploy/myapi` |
 | `SERVICES` | ✓ | | space-separated `unit\|health_url\|expect` (unit name: starts alphanumeric, `[A-Za-z0-9@._-]`, max 80 chars); expect = `2xx` (default; `unit\|url` and `unit\|url\|` both mean 2xx) or `any`. Restarted in order. Health URLs are http(s), and `user:pass@` is refused. They show up in curl argv and logs, so they must carry no credentials or tokens anywhere, query string included |
-| `NODE_BIN` | ✓ | | e.g. `/opt/node/v22.12.0/bin` |
+| `NODE_BIN` | ✓ | | e.g. `/opt/node/v22.23.5/bin` |
 | `ENABLED` | | `yes` | `no` = `--tick` does nothing; manual commands still work |
 | `POLL_INTERVAL` | | `300` | seconds |
 | `APP_SUBDIR` | | | monorepo package dir, used as the cwd for the default build |
@@ -349,7 +349,7 @@ Behavior (`mysql_dump_import [--force]`; any failure returns non-zero, which hol
 REPO=git@github.com:<org>/my-api.git
 BRANCH=dev
 APP_ROOT=/srv/vm-autodeploy/my-api
-NODE_BIN=/opt/node/v22.12.0/bin
+NODE_BIN=/opt/node/v22.23.5/bin
 SHARED_PATHS="logs"                                  # app writes these at runtime; shared dirs owned by svc-my-api
 SERVICES="my-api@1.service|http://127.0.0.1:3001/healthz|2xx my-api@2.service|http://127.0.0.1:3002/healthz|2xx"
 source /opt/vm-autodeploy/hooks/mysql-dump-import.sh
@@ -363,7 +363,7 @@ post_switch(){ mysql_dump_import; }
 REPO=git@github.com:<org>/my-service.git
 BRANCH=main
 APP_ROOT=/srv/vm-autodeploy/my-service
-NODE_BIN=/opt/node/v20.18.1/bin
+NODE_BIN=/opt/node/v24.23.0/bin
 SHARED_PATHS="dist/logs dist/config/local.js"        # linked after the build replaced dist/
 SERVICES="my-service.service|http://127.0.0.1:3100/healthz|2xx"
 
@@ -371,7 +371,7 @@ SERVICES="my-service.service|http://127.0.0.1:3100/healthz|2xx"
 REPO=git@github.com:<org>/my-platform.git
 BRANCH=main
 APP_ROOT=/srv/vm-autodeploy/my-backend
-NODE_BIN=/opt/node/v24.11.1/bin
+NODE_BIN=/opt/node/v26.14.0/bin
 APP_SUBDIR=packages/backend
 WATCH_PATHS="packages/backend packages/shared package.json package-lock.json"
 SHARED_PATHS_PRE="packages/backend/.env"
@@ -390,19 +390,23 @@ Unit examples (`systemd/examples/`), all with `User=svc-<p>`, `Restart=on-failur
 deploy.sh                 # the tool, one file (target ~1,000 lines)
 install.sh                # root, idempotent. Install the tool + units, add a project:
                           #   install.sh tool              → /opt/vm-autodeploy (incl. hooks/), units, known_hosts
-                          #   install.sh node <ver>        → /opt/node/<ver>, sha256 checked against node-versions.sha256
+                          #   install.sh node <ver>        → /opt/node/<ver>, sha256 checked against the installed node-versions.sha256
+                          #                                  (run `tool` first)
                           #   install.sh project <p> --app-root <dir>
                           #                                → users deploy-<p>/svc-<p>, dirs + perms, deploy key (prints pubkey),
                           #                                  conf from example if absent, prints the sudoers line for visudo
+                          #   Trust-checks every dir it writes into before creating it; never chowns an existing path
+                          #   inside a deploy-owned dir (verifies it and prints the fix instead); keys and confs are
+                          #   never overwritten.
 hooks/mysql-dump-import.sh
-node-versions.sha256
+node-versions.sha256      # latest v22, v24, v26 for linux x64 + arm64 (.tar.gz), from nodejs.org SHASUMS256.txt
 known_hosts               # GitHub's published SSH host keys, incl. [ssh.github.com]:443 (REPO=ssh://git@ssh.github.com:443/… fallback)
 systemd/vm-autodeploy@.service
 systemd/vm-autodeploy@.timer
 systemd/examples/{my-api@.service,my-service.service,my-backend.service}
 examples/{api-two-instances,single-build,monorepo-package}.conf
 test/test.sh              # assert-based, stubs on PATH, temp git repo; no framework. Exit 0 pass, 1 fail, 77 prereqs missing
-test/stubs/{sudo,systemctl,curl,mysql,mysqldump,npm,logger,id,ssh}  # + _lib.sh (call log, per-call .seq outcomes); npm also records its cwd
+test/stubs/{sudo,systemctl,curl,mysql,mysqldump,npm,logger,id,ssh,useradd,getent,chown,stat}  # + _lib.sh (call log, per-call .seq outcomes); npm also records its cwd; chown records owners that stat reports
 README.md                 # operate: status, logs, deploy now, rollback, HOLD/resume, DB restore, add project
 LICENSE                   # MIT
 ```

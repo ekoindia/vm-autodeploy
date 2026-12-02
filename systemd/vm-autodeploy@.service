@@ -1,0 +1,15 @@
+# vm-autodeploy poll unit, one instance per project (%i). Installed by install.sh tool; run by the timer.
+# No NoNewPrivileges/sandboxing: `sudo -n systemctl restart` needs setuid; the per-project user is the isolation.
+# TimeoutStartSec must stay >= deploy.sh's MAX_BUDGET (test/test.sh checks they are equal).
+[Unit]
+Description=vm-autodeploy poll for %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=deploy-%i
+Group=deploy-%i
+ExecStart=/opt/vm-autodeploy/deploy.sh %i --tick
+TimeoutStartSec=60min
+KillMode=control-group

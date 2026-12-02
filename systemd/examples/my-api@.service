@@ -1,0 +1,24 @@
+# Example app unit for my-api (adjust and copy to /etc/systemd/system/). LIVE_LINK /srv/apps/my-api -> <APP_ROOT>/current.
+# The deploy user restarts it via its sudoers whitelist; the app runs as svc-my-api and can't change its code.
+# Per-instance env: /etc/my-api/1.env holds PORT=3001, /etc/my-api/2.env PORT=3002 (matches SERVICES in the conf).
+[Unit]
+Description=my-api instance %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=svc-my-api
+Group=svc-my-api
+WorkingDirectory=/srv/apps/my-api
+EnvironmentFile=/etc/my-api/%i.env
+Environment=NODE_ENV=production
+ExecStart=/opt/node/v22.23.5/bin/node server.js
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

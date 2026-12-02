@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Stub useradd: log argv and append a passwd line to $STUB_STATE/passwd (read by the getent and chown stubs).
+# Uids are fake but distinct from the test user (who stands for root): deploy-* = test uid + 2, svc-* = + 3.
+# shellcheck source=SCRIPTDIR/_lib.sh
+source "$(dirname "$0")/_lib.sh"
+log_call "$@"
+home=/nonexistent shell=/bin/sh
+while (($# > 1)); do
+	case "$1" in
+	--home-dir) home=$2 && shift ;;
+	--shell) shell=$2 && shift ;;
+	esac
+	shift
+done
+name=$1
+if grep -q "^$name:" "$STUB_STATE/passwd" 2>/dev/null; then
+	echo "useradd: user '$name' already exists" >&2
+	exit 9
+fi
+base=$(stat -c %u "$STUB_STATE")
+case "$name" in
+deploy-*) uid=$((base + 2)) ;;
+svc-*) uid=$((base + 3)) ;;
+*) uid=$((base + 4)) ;;
+esac
+printf '%s:x:%d:%d::%s:%s\n' "$name" "$uid" "$uid" "$home" "$shell" >>"$STUB_STATE/passwd"

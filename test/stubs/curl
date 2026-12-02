@@ -2,17 +2,19 @@
 # Stub curl. Alert mode (-K -): stores the URL from the stdin config and the body; exit code from curl_alert.seq.
 # Health mode (URL http://stub/<unit>): HTTP code from curl.seq, else curl_force, else <running release>/health.<unit>,
 # else 200; printed when -w is given; code 000 exits 7 like a refused connection; T = timeout (000, exit 28).
-# Ignores -q; --noproxy takes an argument.
+# Download mode (https://nodejs.org/ URL with -o <file>): copies $STUB_STATE/download to <file>; exit code from
+# download.seq. Ignores -q; --noproxy and --proto take an argument.
 # shellcheck source=SCRIPTDIR/_lib.sh
 source "$(dirname "$0")/_lib.sh"
 log_call "$@"
-url='' data='' config='' write_out=''
+url='' data='' config='' write_out='' out=''
 while (($#)); do
 	case "$1" in
 	-K) config=$2 && shift ;;
 	--data-binary | -d) data=$2 && shift ;;
 	-w) write_out=$2 && shift ;;
-	-o | -m | -H | --noproxy) shift ;;
+	-o) out=$2 && shift ;;
+	-m | -H | --noproxy | --proto) shift ;;
 	http://* | https://*) url=$1 ;;
 	esac
 	shift
@@ -22,6 +24,12 @@ if [[ "$config" == - ]]; then
 	printf '%s\n' "$data" >>"$STUB_STATE/alerts"
 	if rc=$(next_seq curl_alert); then exit "$rc"; fi
 	exit 0
+fi
+if [[ "$url" == https://nodejs.org/* ]]; then
+	rc=0
+	if seq_rc=$(next_seq download); then rc=$seq_rc; fi
+	if ((rc == 0)); then cp -- "$STUB_STATE/download" "$out"; fi
+	exit "$rc"
 fi
 unit=${url##*/}
 if code=$(next_seq curl); then

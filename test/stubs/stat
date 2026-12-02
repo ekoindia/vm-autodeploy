@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Stub stat: `stat -c '%u %a' -- <path>` for a path the chown stub recorded prints the recorded uid (unprivileged
+# tests can't really chown). Every other call runs the real stat found after this dir on PATH. Not logged: it is
+# called often by deploy.sh and the harness.
+self_dir=$(cd "$(dirname "$0")" && pwd -P)
+real=
+IFS=: read -ra path_dirs <<<"$PATH"
+for dir in "${path_dirs[@]}"; do
+	[[ "$dir" == "$self_dir" ]] && continue
+	if [[ -x "$dir/stat" ]]; then
+		real=$dir/stat
+		break
+	fi
+done
+[[ -n "$real" ]] || {
+	echo "stat stub: real stat not found" >&2
+	exit 127
+}
+if [[ "$#" == 4 && "$1" == -c && "$2" == '%u %a' && "$3" == -- && -s "${STUB_STATE:-/nonexistent}/owners" ]]; then
+	uid=$(awk -F '\t' -v p="$4" '$2 == p { u = $1 } END { print u }' "$STUB_STATE/owners")
+	if [[ -n "$uid" ]]; then
+		out=$("$real" -c '%u %a' -- "$4") || exit
+		printf '%s %s\n' "$uid" "${out#* }"
+		exit 0
+	fi
+fi
+exec "$real" "$@"

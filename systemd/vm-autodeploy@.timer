@@ -1,0 +1,11 @@
+# Fires the poll every minute; deploy.sh --tick returns at once until POLL_INTERVAL has passed.
+# Enable per project after the first manual deploy: systemctl enable --now vm-autodeploy@<p>.timer
+[Unit]
+Description=vm-autodeploy poll timer for %i
+
+[Timer]
+OnCalendar=minutely
+Persistent=false
+
+[Install]
+WantedBy=timers.target

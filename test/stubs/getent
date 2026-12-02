@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Stub getent: `getent passwd <user>` prints the user's line from $STUB_STATE/passwd (written by the useradd stub
+# or pre-seeded by a test); exit 2 when absent, like the real one.
+# shellcheck source=SCRIPTDIR/_lib.sh
+source "$(dirname "$0")/_lib.sh"
+log_call "$@"
+[[ "$#" == 2 && "$1" == passwd ]] || exit 2
+grep "^$2:" "$STUB_STATE/passwd" 2>/dev/null || exit 2

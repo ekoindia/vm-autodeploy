@@ -73,7 +73,7 @@ setup_case() {
 	export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 	export PATH="$STUBS_DIR:$PATH"
 	local stub
-	for stub in sudo systemctl curl mysql mysqldump npm logger id ssh; do
+	for stub in sudo systemctl curl mysql mysqldump npm logger id ssh useradd getent chown stat; do
 		[[ "$(command -v "$stub")" == "$STUBS_DIR/$stub" ]] || fail "stub $stub not on PATH; refusing to run real commands"
 	done
 	mkdir -p "$STUB_STATE" "$APP_ROOT/shared" "$ETC" "$CASE_DIR/node/bin"
@@ -3142,6 +3142,334 @@ t_db_baseline_mode() {
 	deploy_ok >/dev/null
 	assert_grep "$OUT" 'skip: no dump changes'
 	assert_eq "$(calls '^mysql')" 0
+}
+
+# ---------- phase i: install.sh, units, examples, pinned data ----------
+
+# Copy install.sh and what it installs into $CASE_DIR/src with test seams patched: fake root prefix, caller as
+# trusted owner, fault hook. Fake root (id -u = 0) is switched on; $CASE_DIR/srv holds app roots.
+make_install() {
+	local src="$CASE_DIR/src"
+	[[ -f "$ROOT_DIR/install.sh" ]] || fail "make_install: $ROOT_DIR/install.sh not found"
+	mkdir -p "$src" "$CASE_DIR/root" "$CASE_DIR/srv" "$CASE_DIR/tmpdir"
+	cp -R "$ROOT_DIR"/{deploy.sh,hooks,systemd,examples,known_hosts,node-versions.sha256} "$src/"
+	# shellcheck disable=SC2016 # $1 and $$ are meant literally in the patched hook
+	sed -e "s|^PREFIX=\$|PREFIX=$CASE_DIR/root|" \
+		-e "s|^TRUSTED_UID=0\$|TRUSTED_UID=$TEST_UID|" \
+		-e 's|^test_hook() { :; }$|test_hook() { [[ ${DIE_AT:-} == "$1" ]] \&\& kill -9 $$; [[ ${FAIL_AT:-} != "$1" ]]; }|' \
+		"$ROOT_DIR/install.sh" >"$src/install.sh"
+	grep -qx "PREFIX=$CASE_DIR/root" "$src/install.sh" || fail "make_install: PREFIX seam not patched"
+	grep -qx "TRUSTED_UID=$TEST_UID" "$src/install.sh" || fail "make_install: TRUSTED_UID seam not patched"
+	grep -q 'DIE_AT' "$src/install.sh" || fail "make_install: test_hook seam not patched"
+	echo 0 >"$STUB_STATE/uid"
+	export TMPDIR="$CASE_DIR/tmpdir"
+}
+
+# Run the patched install.sh with the given args.
+run_install() { run "$BASH" "$CASE_DIR/src/install.sh" "$@"; }
+
+# Print "<uid> <mode>" of <path> (the uid the chown stub recorded, if any).
+own_mode() { stat -c '%u %a' -- "$1"; }
+
+# Print every path, mode and type under the fake root and srv (what a refused install must leave alone).
+fs_snapshot() { find "$CASE_DIR/root" "$CASE_DIR/srv" -printf '%p %m %y\n' | sort; }
+
+# Assert `install.sh <args>` exits 1 with /<regex>/ and touches nothing: no useradd, no chown, same filesystem.
+assert_install_refused() {
+	local regex=$1 before
+	shift
+	before=$(fs_snapshot)
+	: >"$STUB_LOG"
+	run_install "$@"
+	[[ "$RC" == 1 ]] || fail "[$*]: expected rc 1, got $RC: $(<"$OUT")"
+	grep -qE -- "$regex" "$OUT" || fail "[$*]: no /$regex/ in: $(<"$OUT")"
+	assert_eq "$(calls '^useradd')" 0 "[$*] useradd calls"
+	assert_eq "$(calls '^chown')" 0 "[$*] chown calls"
+	assert_eq "$(fs_snapshot)" "$before" "[$*] changed the filesystem"
+}
+
+t_install_usage() {
+	make_install
+	local args long
+	long=$(printf 'a%.0s' {1..26})
+	for args in "" "bogus" "tool extra" "node" "node 22.1" "node v22" "node v22.1.0 extra" "project" "project p" \
+		"project p --app-root" "project p --root /srv/p" "project Bad_Name --app-root /srv/p" \
+		"project p --app-root srv/p" "project $long --app-root /srv/p" "project p --app-root /a/../b" \
+		"project p --app-root /a/./b" "project p --app-root /" "project p --app-root /a/"; do
+		# shellcheck disable=SC2086 # word splitting intended
+		run_install $args
+		[[ "$RC" == 64 ]] || fail "args [$args]: expected 64, got $RC: $(<"$OUT")"
+	done
+	assert_grep "$OUT" 'usage'
+	run_install project p --app-root '/a/$(id)'
+	assert_rc 64
+	run_install project p --app-root '/a b'
+	assert_rc 64
+	assert_eq "$(find "$CASE_DIR/root" "$CASE_DIR/srv" -mindepth 1 | wc -l)" 0
+	rm "$STUB_STATE/uid"
+	run_install tool
+	assert_rc 1
+	assert_grep "$OUT" 'root'
+	run_install project p --app-root "$CASE_DIR/srv/p"
+	assert_rc 1
+	assert_eq "$(find "$CASE_DIR/root" "$CASE_DIR/srv" -mindepth 1 | wc -l)" 0
+	assert_eq "$(calls '^useradd')" 0
+}
+
+t_install_tool() {
+	make_install
+	local r="$CASE_DIR/root" pair dst mode src dir
+	run_install tool
+	assert_rc 0
+	for pair in "opt/vm-autodeploy/deploy.sh 755 deploy.sh" \
+		"opt/vm-autodeploy/hooks/mysql-dump-import.sh 644 hooks/mysql-dump-import.sh" \
+		"opt/vm-autodeploy/node-versions.sha256 644 node-versions.sha256" \
+		"etc/vm-autodeploy/known_hosts 644 known_hosts" \
+		"etc/systemd/system/vm-autodeploy@.service 644 systemd/vm-autodeploy@.service" \
+		"etc/systemd/system/vm-autodeploy@.timer 644 systemd/vm-autodeploy@.timer"; do
+		read -r dst mode src <<<"$pair"
+		assert_eq "$(stat -c %a "$r/$dst")" "$mode" "$dst mode"
+		cmp -s "$r/$dst" "$CASE_DIR/src/$src" || fail "$dst differs from $src"
+	done
+	for dir in opt opt/vm-autodeploy opt/vm-autodeploy/hooks etc etc/vm-autodeploy etc/vm-autodeploy/keys \
+		etc/systemd/system; do
+		assert_eq "$(stat -c %a "$r/$dir")" 755 "$dir mode"
+	done
+	assert_grep "$STUB_LOG" '^systemctl daemon-reload$'
+	echo '# upgraded' >>"$CASE_DIR/src/deploy.sh"
+	run_install tool
+	assert_rc 0
+	cmp -s "$r/opt/vm-autodeploy/deploy.sh" "$CASE_DIR/src/deploy.sh" || fail "rerun did not upgrade deploy.sh"
+	assert_eq "$(find "$r" -name '.*' | wc -l)" 0 "leftover temp files"
+	assert_eq "$(calls '^systemctl daemon-reload$')" 2
+}
+
+t_install_project() {
+	make_install
+	local app="$CASE_DIR/srv/p" r="$CASE_DIR/root" du=$((TEST_UID + 2)) key conf sums
+	key="$r/etc/vm-autodeploy/keys/p"
+	conf="$r/etc/vm-autodeploy/p.conf"
+	run_install project p --app-root "$app"
+	assert_rc 0
+	assert_grep "$STUB_LOG" "^useradd --system --user-group --shell /usr/sbin/nologin --home-dir $app/home --no-create-home deploy-p\$"
+	assert_grep "$STUB_LOG" '^useradd --system --user-group --shell /usr/sbin/nologin --home-dir /nonexistent --no-create-home svc-p$'
+	assert_eq "$(own_mode "$app")" "$du 755" "app root"
+	assert_eq "$(own_mode "$app/releases")" "$du 755" "releases"
+	assert_eq "$(own_mode "$app/state")" "$du 750" "state"
+	assert_eq "$(own_mode "$app/home")" "$du 700" "home"
+	assert_eq "$(own_mode "$app/shared")" "$TEST_UID 755" "shared"
+	assert_no_file "$app/repo.git"
+	assert_eq "$(own_mode "$key")" "$du 600" "key"
+	assert_eq "$(stat -c %a "$key.pub")" 644 "key.pub"
+	assert_grep "$OUT" '^ssh-ed25519 [A-Za-z0-9+/=]+ vm-autodeploy-p$'
+	assert_grep "$OUT" 'read-only deploy key'
+	assert_eq "$(stat -c %a "$conf")" 640 "conf mode"
+	assert_grep "$STUB_LOG" '^chown -h root:deploy-p '
+	assert_grep "$conf" "^APP_ROOT=$app\$"
+	diff <(grep -v '^APP_ROOT=' "$conf") <(grep -v '^APP_ROOT=' "$CASE_DIR/src/examples/single-build.conf") >/dev/null ||
+		fail "conf differs from the example beyond APP_ROOT"
+	assert_grep "$OUT" 'deploy-p ALL=\(root\) NOPASSWD: /usr/bin/systemctl restart '
+	assert_grep "$OUT" 'visudo -f /etc/sudoers\.d/vm-autodeploy-p'
+	assert_grep "$OUT" "ln -s $app/current /srv/apps/p"
+	assert_grep "$OUT" 'sudo -u deploy-p /opt/vm-autodeploy/deploy.sh p --deploy'
+	assert_grep "$OUT" 'systemctl enable --now vm-autodeploy@p\.timer'
+	assert_eq "$(calls '^chown ')" "$(calls '^chown -h ')" "every chown is chown -h"
+	assert_eq "$(calls '^chown ')" 6 "chowns: releases state home key conf app"
+	sums=$(cksum "$key" "$key.pub" "$conf")
+	: >"$STUB_LOG"
+	run_install project p --app-root "$app"
+	assert_rc 0
+	assert_eq "$(calls '^useradd')" 0
+	assert_eq "$(grep '^chown' "$STUB_LOG")" "chown -h deploy-p:deploy-p -- $app" "rerun chowns only the app root"
+	assert_eq "$(cksum "$key" "$key.pub" "$conf")" "$sums" "rerun changed key or conf"
+	rmdir "$app/state"
+	: >"$STUB_LOG"
+	run_install project p --app-root "$app"
+	assert_rc 0
+	assert_eq "$(own_mode "$app/state")" "$du 750" "recreated state"
+	assert_eq "$(calls "^chown -h deploy-p:deploy-p -- $app/state\$")" 1
+	chmod 777 "$app/releases"
+	run_install project p --app-root "$app"
+	assert_rc 1
+	assert_grep "$OUT" "chmod 755 $app/releases"
+	assert_eq "$(stat -c %a "$app/releases")" 777 "verify must not fix"
+	chmod 755 "$app/releases"
+	run_install project p --app-root "$CASE_DIR/srv/other"
+	assert_rc 1
+	assert_grep "$OUT" 'app root mismatch'
+	assert_no_file "$CASE_DIR/srv/other"
+}
+
+t_install_interrupted() {
+	make_install
+	local app="$CASE_DIR/srv/p" du=$((TEST_UID + 2))
+	run env DIE_AT=chown:state "$BASH" "$CASE_DIR/src/install.sh" project p --app-root "$app"
+	assert_rc 137
+	assert_eq "$(own_mode "$app")" "$TEST_UID 755" "app root still root-owned"
+	assert_eq "$(own_mode "$app/state")" "$TEST_UID 750" "state still root-owned"
+	: >"$STUB_LOG"
+	run_install project p --app-root "$app"
+	assert_rc 0
+	assert_eq "$(calls "^chown -h deploy-p:deploy-p -- $app/state\$")" 1 "state re-applied"
+	assert_eq "$(own_mode "$app/state")" "$du 750"
+	assert_eq "$(own_mode "$app")" "$du 755"
+	: >"$STUB_LOG"
+	run_install project p --app-root "$app"
+	assert_rc 0
+	assert_eq "$(grep '^chown' "$STUB_LOG")" "chown -h deploy-p:deploy-p -- $app" "verify branch chowns only the app root"
+	mkdir -m 777 "$CASE_DIR/srv/q"
+	run env DIE_AT=check:subdirs "$BASH" "$CASE_DIR/src/install.sh" project q --app-root "$CASE_DIR/srv/q"
+	assert_rc 137
+	assert_eq "$(stat -c %a "$CASE_DIR/srv/q")" 755 "app root secured before the subdir checks"
+}
+
+t_install_trust() {
+	make_install
+	local srv="$CASE_DIR/srv" passwd="$STUB_STATE/passwd"
+	mkdir -m 775 "$srv/gw"
+	assert_install_refused 'writable' project p --app-root "$srv/gw/sub/p"
+	chmod 755 "$srv/gw"
+	mkdir "$srv/real"
+	ln -s real "$srv/link"
+	assert_install_refused 'symlink' project p --app-root "$srv/link/p"
+	mkdir -p "$srv/p3"
+	ln -s "$srv/real" "$srv/p3/releases"
+	assert_install_refused 'releases' project p --app-root "$srv/p3"
+	printf 'deploy-p:x:%d:%d::/elsewhere/home:/usr/sbin/nologin\n' $((TEST_UID + 2)) $((TEST_UID + 2)) >"$passwd"
+	assert_install_refused 'app root mismatch' project p --app-root "$srv/p4"
+	printf 'svc-p:x:0:0::/nonexistent:/usr/sbin/nologin\n' >"$passwd"
+	assert_install_refused 'uid 0' project p --app-root "$srv/p5"
+	printf 'deploy-p:x:%d:%d::%s:/usr/sbin/nologin\nsvc-p:x:%d:%d::/nonexistent:/usr/sbin/nologin\n' \
+		$((TEST_UID + 5)) $((TEST_UID + 5)) "$srv/p6/home" $((TEST_UID + 5)) $((TEST_UID + 5)) >"$passwd"
+	assert_install_refused 'same uid' project p --app-root "$srv/p6"
+	rm "$passwd"
+	mkdir -m 775 "$CASE_DIR/root/etc"
+	run_install tool
+	assert_rc 1
+	assert_grep "$OUT" 'writable'
+	assert_no_file "$CASE_DIR/root/etc/vm-autodeploy"
+}
+
+t_install_node() {
+	make_install
+	local r="$CASE_DIR/root" ver=v99.1.2 arch name sum pins
+	case "$(uname -m)" in
+	x86_64) arch=x64 ;;
+	aarch64) arch=arm64 ;;
+	*) fail "unsupported test arch $(uname -m)" ;;
+	esac
+	name="node-$ver-linux-$arch"
+	pins="$r/opt/vm-autodeploy/node-versions.sha256"
+	mkdir -p "$CASE_DIR/tarball/$name/bin"
+	printf '#!/bin/sh\necho %s\n' "$ver" >"$CASE_DIR/tarball/$name/bin/node"
+	chmod 755 "$CASE_DIR/tarball/$name/bin/node"
+	tar -czf "$STUB_STATE/download" -C "$CASE_DIR/tarball" "$name"
+	sum=$(sha256sum <"$STUB_STATE/download")
+	sum=${sum%% *}
+	run_install node "$ver"
+	assert_rc 1
+	assert_grep "$OUT" 'install\.sh tool'
+	run_install tool
+	assert_rc 0
+	: >"$STUB_LOG"
+	run_install node "$ver"
+	assert_rc 1
+	assert_grep "$OUT" 'not pinned'
+	printf '%064d  %s.tar.gz\n' 0 "$name" >>"$CASE_DIR/src/node-versions.sha256"
+	printf '%s  %s.tar.gz\n' "$sum" "$name" >>"$pins"
+	echo 22 >"$STUB_STATE/download.seq"
+	run_install node "$ver"
+	assert_rc 1
+	cp "$STUB_STATE/download" "$CASE_DIR/download.good"
+	echo junk >"$STUB_STATE/download"
+	run_install node "$ver"
+	assert_rc 1
+	assert_grep "$OUT" 'checksum'
+	assert_eq "$(find "$r/opt/node" -mindepth 1 | wc -l)" 0 "nothing installed after failures"
+	cp "$CASE_DIR/download.good" "$STUB_STATE/download"
+	mkdir -p "$r/opt/node/.$ver.tmp"
+	echo junk >"$r/opt/node/.$ver.tmp/junk"
+	: >"$STUB_LOG"
+	run_install node "$ver"
+	assert_rc 0
+	assert_grep "$STUB_LOG" "^curl -q -fsS --proto =https --tlsv1.2 -o .* https://nodejs\.org/dist/$ver/$name\.tar\.gz\$"
+	assert_eq "$("$r/opt/node/$ver/bin/node")" "$ver"
+	assert_eq "$(stat -c %a "$r/opt/node/$ver")" 755
+	assert_no_file "$r/opt/node/.$ver.tmp"
+	assert_eq "$(find "$CASE_DIR/tmpdir" -mindepth 1 | wc -l)" 0 "download temp dir left"
+	: >"$STUB_LOG"
+	run_install node "$ver"
+	assert_rc 0
+	assert_grep "$OUT" 'already installed'
+	assert_eq "$(calls '^curl')" 0
+}
+
+t_examples_valid() {
+	make_deploy
+	local f n=0
+	: >"$ETC/test-db.cnf"
+	for f in "$ROOT_DIR"/examples/*.conf; do
+		sed -e 's|<org>|org|g' -e "s|^APP_ROOT=.*|APP_ROOT=$APP_ROOT|" -e "s|^NODE_BIN=.*|NODE_BIN=$CASE_DIR/node/bin|" \
+			-e "s|^source /opt/vm-autodeploy/hooks/|source $ROOT_DIR/hooks/|" -e "s|^DB_CNF=.*|DB_CNF=$ETC/test-db.cnf|" \
+			"$f" >"$ETC/test.conf"
+		chmod 640 "$ETC/test.conf"
+		run_deploy test --status
+		if grep -q 'conf error' "$OUT"; then fail "${f##*/} refused: $(<"$OUT")"; fi
+		[[ "$RC" == 0 ]] || fail "${f##*/}: rc $RC: $(<"$OUT")"
+		n=$((n + 1))
+	done
+	assert_eq "$n" 3 "example confs"
+	assert_grep "$ROOT_DIR/examples/api-two-instances.conf" '^source /opt/vm-autodeploy/hooks/mysql-dump-import\.sh$'
+}
+
+t_units_static() {
+	local svc="$ROOT_DIR/systemd/vm-autodeploy@.service" timer="$ROOT_DIR/systemd/vm-autodeploy@.timer" line u
+	local budget minutes
+	for line in 'Type=oneshot' 'User=deploy-%i' 'Group=deploy-%i' 'ExecStart=/opt/vm-autodeploy/deploy\.sh %i --tick' \
+		'KillMode=control-group' 'Wants=network-online\.target' 'After=network-online\.target'; do
+		assert_grep "$svc" "^$line\$"
+	done
+	assert_no_grep "$svc" '^NoNewPrivileges'
+	budget=$(sed -n 's/^MAX_BUDGET=\([0-9]*\).*/\1/p' "$ROOT_DIR/deploy.sh")
+	minutes=$(sed -n 's/^TimeoutStartSec=\([0-9]*\)min$/\1/p' "$svc")
+	[[ -n "$budget" && -n "$minutes" ]] || fail "MAX_BUDGET or TimeoutStartSec not found"
+	assert_eq "$((minutes * 60))" "$budget" "TimeoutStartSec vs MAX_BUDGET"
+	for line in 'OnCalendar=minutely' 'Persistent=false' 'WantedBy=timers\.target'; do assert_grep "$timer" "^$line\$"; done
+	for u in my-api@.service my-service.service my-backend.service; do
+		for line in 'User=svc-' 'Group=svc-' 'Restart=on-failure$' 'WorkingDirectory=/srv/apps/' \
+			'ExecStart=/opt/node/v[0-9.]+/bin/node ' 'WantedBy=multi-user\.target$'; do
+			assert_grep "$ROOT_DIR/systemd/examples/$u" "^$line"
+		done
+	done
+	assert_grep "$ROOT_DIR/systemd/examples/my-api@.service" '^EnvironmentFile=/etc/my-api/%i\.env$'
+	assert_grep "$ROOT_DIR/systemd/examples/my-service.service" '^WorkingDirectory=/srv/apps/my-service/dist$'
+	assert_grep "$ROOT_DIR/systemd/examples/my-backend.service" '^WorkingDirectory=/srv/apps/my-backend/packages/backend$'
+}
+
+t_pinned_data() {
+	local hosts="$ROOT_DIR/known_hosts" pins="$ROOT_DIR/node-versions.sha256" fp line ver arch major
+	local pin_re='^[0-9a-f]{64}  node-v[0-9]+\.[0-9]+\.[0-9]+-linux-(x64|arm64)\.tar\.gz$'
+	run ssh-keygen -lf "$hosts"
+	assert_rc 0
+	assert_eq "$(wc -l <"$OUT")" 6 "known_hosts keys"
+	for fp in SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU SHA256:p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM \
+		SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s; do
+		assert_eq "$(grep -cF " $fp " "$OUT")" 2 "$fp"
+	done
+	assert_eq "$(grep -c '^github\.com ' "$hosts")" 3 "github.com lines"
+	assert_eq "$(grep -c '^\[ssh\.github\.com\]:443 ' "$hosts")" 3 "ssh.github.com:443 lines"
+	while IFS= read -r line; do
+		[[ "$line" =~ $pin_re ]] || fail "bad pin line: $line"
+	done <"$pins"
+	for major in 22 24 26; do
+		for arch in x64 arm64; do
+			assert_eq "$(grep -cE "  node-v$major\.[0-9]+\.[0-9]+-linux-$arch\.tar\.gz\$" "$pins")" 1 "v$major $arch pin"
+		done
+	done
+	while read -r ver; do
+		for arch in x64 arm64; do assert_grep "$pins" "  node-$ver-linux-$arch\.tar\.gz\$"; done
+	done < <(grep -ohE '/opt/node/v[0-9]+\.[0-9]+\.[0-9]+' "$ROOT_DIR"/examples/*.conf "$ROOT_DIR"/systemd/examples/* |
+		sed 's|/opt/node/||' | sort -u)
 }
 
 # ---------- runner ----------

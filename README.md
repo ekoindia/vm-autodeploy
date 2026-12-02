@@ -13,9 +13,10 @@ A per-project systemd timer polls the branch. When the branch tip changes, it bu
 - switch, rolling restart with health checks, automatic rollback, commit and prune;
 - crash recovery: an interrupted deploy is rolled back, finished or held on the next run;
 - operator commands (`--hold`, `--resume`, `--rollback`, `--status`) and webhook alerts;
-- optional MySQL dump-import hook for staging, with `--import-db` and `--db-baseline`.
+- optional MySQL dump-import hook for staging, with `--import-db` and `--db-baseline`;
+- `install.sh` (tool, pinned Node, per-project users, dirs, key and conf), the systemd units and example confs.
 
-Still to come: `install.sh` with the systemd units, and the operator guide.
+Still to come: the operator guide.
 
 ## Documentation
 

@@ -1,0 +1,22 @@
+# Example app unit for my-backend (adjust and copy to /etc/systemd/system/). LIVE_LINK /srv/apps/my-backend -> <APP_ROOT>/current.
+# The deploy user restarts it via its sudoers whitelist; the app runs as svc-my-backend and can't change its code.
+[Unit]
+Description=my-backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=svc-my-backend
+Group=svc-my-backend
+WorkingDirectory=/srv/apps/my-backend/packages/backend
+Environment=NODE_ENV=production
+ExecStart=/opt/node/v26.14.0/bin/node dist/main.js
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

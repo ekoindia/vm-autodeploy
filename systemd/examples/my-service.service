@@ -1,0 +1,22 @@
+# Example app unit for my-service (adjust and copy to /etc/systemd/system/). LIVE_LINK /srv/apps/my-service -> <APP_ROOT>/current.
+# The deploy user restarts it via its sudoers whitelist; the app runs as svc-my-service and can't change its code.
+[Unit]
+Description=my-service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=svc-my-service
+Group=svc-my-service
+WorkingDirectory=/srv/apps/my-service/dist
+Environment=NODE_ENV=production
+ExecStart=/opt/node/v24.23.0/bin/node index.js
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -2,8 +2,8 @@
 
 How `deploy.sh` works, for maintainers. The spec and rationale live in [PLAN.md](PLAN.md); this file describes the code as built. Operators should read the README instead.
 
-**Build status:** phases a–h are done: harness, sanity checks and lock, fetch and decide, build, switch, restart, rollback, commit and prune, recovery of interrupted deploys, operator modes (`--hold`, `--resume`, `--rollback`, `--status`, `--import-db`, `--db-baseline`), webhook alerts and the MySQL dump hook. Still to come:
-- i: `install.sh` and the systemd units.
+**Build status:** phases a–i are done: harness, sanity checks and lock, fetch and decide, build, switch, restart, rollback, commit and prune, recovery of interrupted deploys, operator modes (`--hold`, `--resume`, `--rollback`, `--status`, `--import-db`, `--db-baseline`), webhook alerts, the MySQL dump hook, and `install.sh` with the systemd units, examples and pinned data (§13). Still to come:
+- j: the README operator guide.
 
 ## 1. Shape of the script
 
@@ -214,12 +214,15 @@ Every failure prints `mysql_dump_import: <what>` and returns 1; the deploy then 
 ## 12. Tests
 
 - **Runner:** `test/test.sh` runs each `t_*` case in a fresh `bash` process and a fresh dir under `test/tmp/`.
-- **Stubs:** `test/stubs/` shadow `sudo systemctl curl mysql mysqldump npm logger id ssh`, and a case aborts unless every one of them is a stub.
+- **Stubs:** `test/stubs/` shadow `sudo systemctl curl mysql mysqldump npm logger id ssh useradd getent chown stat`, and a case aborts unless every one of them is a stub.
 - **How stubs decide outcomes:**
   - `*.seq` files script per-call results;
   - `systemctl` records which release a unit runs (`running.<u>`). Its `F` mode means the restart took effect but the command still reported failure;
-  - `curl` derives its health result from the running release's `health.<unit>` file, `curl_force`, or `curl.seq`. `T` means timeout.
+  - `curl` derives its health result from the running release's `health.<unit>` file, `curl_force`, or `curl.seq`. `T` means timeout. With an `https://nodejs.org/` URL and `-o` it copies `$STUB_STATE/download` (exit code from `download.seq`);
+  - `useradd` appends a passwd line to `$STUB_STATE/passwd` (deploy-* = test uid + 2, svc-* = + 3), which `getent` reads and tests may pre-seed;
+  - `chown` never changes ownership: it records `<uid>\t<path>` in `$STUB_STATE/owners` (`root` = the test uid), and `stat -c '%u %a' -- <path>` reports that uid. Every other `stat` call runs the real one, so deploy.sh cases are unaffected.
 - **Fault injection:** `DIE_AT=<point>` kills the patched copy with SIGKILL at a fault point; `FAIL_AT=<point>` makes it fail there.
+- **install.sh tests** (`t_install_*`) patch a copy (`make_install`): `PREFIX=` → `$CASE_DIR/root`, `TRUSTED_UID=0` → the test uid, and the same `test_hook` as deploy.sh; fake root comes from the `id` stub. App roots live under `$CASE_DIR/srv`. Refusals must leave the filesystem unchanged (`fs_snapshot`), with no `useradd` or `chown` call.
 - **DB hook tests** (`t_db_*`, `t_import_db_*`) source the real hook. A fake `df` (free space) or a slow fake `mysql` (crash mid-import) goes in the fixture's `node/bin`, which is first on the step's PATH, so no extra stubs are needed.
 - **Recovery tests** (`t_recover_*`) kill at each fault point, check the next run converges, then require a further run to change nothing (`assert_noop_rerun` compares a snapshot of state, link, releases, refs and restarts). Double crashes arm a second `DIE_AT` in the recovery run. Group kills start deploy.sh under `setsid` and kill the whole process group (plus the hook's own group), like the unit's control-group kill.
 
@@ -229,5 +232,35 @@ Point names used so far:
 - `switch:linked`, `switch:swapped`, `switch:synced`
 - `restart:<u>`, `restarted:<u>`
 - `commit:ref`, `prune:dir`, `prune:ref`
+- install.sh: `check:subdirs`, `chown:<subdir>`
 
 How to run the suite is in [SETUP.md](SETUP.md#running-the-tests).
+
+## 13. install.sh
+
+Root-only installer, one file (~270 lines), run from a checkout (`SRC` = its own dir). Exit 0 ok, 1 failure, 64 usage. Every system path is `$PREFIX/…` (empty in production; the test seam). It never sources deploy.sh: `check_trusted_path` is a copy of deploy.sh's, so each script stays one file.
+
+| Command | Does |
+|---|---|
+| `tool` | `make_root_dir` for `/opt/vm-autodeploy/hooks`, `/etc/vm-autodeploy/keys`, `/etc/systemd/system`; `put_file` deploy.sh (755), hooks, `node-versions.sha256`, `known_hosts`, both units (644); `systemctl daemon-reload`. Rerun = upgrade |
+| `node <vX.Y.Z>` | arch from `uname -m` (x64/arm64); pin read from the **installed** `node-versions.sha256` (missing → "run install.sh tool first"; no line → "not pinned", no download); `/opt/node/<ver>` present → done; curl to a `mktemp -d` (removed on exit), `sha256sum` must match, `rm -rf` any stale `.<ver>.tmp`, extract there with `--no-same-owner --strip-components=1`, `mv -T` into place. The dir only appears after a full extraction, so it is the completion marker |
+| `project <p> --app-root <dir>` | see below |
+
+**Safety rules:**
+- `make_root_dir <dir>` trust-checks the nearest existing ancestor **before** `mkdir -p`, then the result. A symlink or a non-root/g+w/o+w ancestor stops the run before anything is created.
+- `put_file` installs to `.<name>.tmp` in the target dir and renames, so a tick starting mid-upgrade never runs a half-written deploy.sh.
+- `--app-root` must be `^(/[A-Za-z0-9._-]+)+$` with no `.`/`..` component: safe unquoted in the generated conf.
+- Existing users are never modified. `check_users` refuses uid 0, deploy and svc sharing a uid, or a deploy user whose home isn't `<app-root>/home` (a rerun with another app root). It runs before any filesystem change, and again after `useradd`.
+
+**`project` order:**
+1. `check_users` (read-only).
+2. `make_root_dir` the app root's parent; the app root must be a real dir (or is created root-owned 755); `chmod 755` it, so from here only its owner can rename entries in it.
+3. `test_hook check:subdirs`; each of `releases state home shared` must be absent or a real dir.
+4. `useradd` the missing users, `check_users` again.
+5. Subdirs via `app_subdir`: missing → `mkdir -m` + `chown -h`. Existing: while the app root is still root-owned (first run, or one killed before step 6), re-apply `chown -h` + `chmod`; once it is deploy-owned, only verify and print `chown -h … && chmod …` on mismatch (exit 1). Never re-chowning inside a deploy-owned dir removes the check-then-chown race.
+6. `chown -h deploy-<p>:deploy-<p>` the app root (every run: its parent is trusted, so only root can swap it). An interrupted first run is repaired by a rerun.
+7. Deploy key (ed25519, `ssh-keygen -N ''`), only if absent: key `deploy-<p>` 600, `.pub` 644. The public key is printed every run.
+8. Conf from `examples/single-build.conf` with `APP_ROOT=` set, only if absent: written to `.<p>.conf.tmp`, 640, `chown -h root:deploy-<p>`, renamed.
+9. Prints the manual steps: edit the conf, the sudoers line for `visudo`, the LIVE_LINK, shared paths, first deploy, enabling the timer.
+
+**Units:** `vm-autodeploy@.service` (oneshot, `User=deploy-%i`, `ExecStart=… %i --tick`, `TimeoutStartSec=60min` = `MAX_BUDGET`, `KillMode=control-group`, no `NoNewPrivileges` because sudo needs setuid) and `vm-autodeploy@.timer` (minutely, not persistent). `t_units_static` keeps `TimeoutStartSec` equal to `MAX_BUDGET`; `t_examples_valid` runs every example conf through deploy.sh's validator; `t_pinned_data` checks `known_hosts` against GitHub's documented fingerprints and that every Node version the examples name is pinned for x64 and arm64.
