@@ -59,7 +59,7 @@ parse_args() {
 	case "$MODE" in
 	--tick | --deploy | --force | --resume | --import-db | --status) ((${#MODE_ARGS[@]} == 0)) || usage ;;
 	--rollback) ((${#MODE_ARGS[@]} <= 1)) || usage ;;
-	--db-baseline) ((${#MODE_ARGS[@]} == 1)) || usage ;;
+	--db-baseline) { ((${#MODE_ARGS[@]} == 1)) && [[ "${MODE_ARGS[0]}" =~ ^[0-9a-f]{7,40}$ ]]; } || usage ;;
 	--hold) ;;
 	*) usage ;;
 	esac
@@ -81,7 +81,7 @@ check_trusted_path() {
 # Clear every known conf key and hook function (so the caller's env can't fill gaps), then source the conf.
 load_conf() {
 	unset "${CONF_KEYS[@]}"
-	unset -f build post_switch
+	unset -f build post_switch mysql_dump_import
 	# shellcheck source=/dev/null
 	source "$CONF"
 }
@@ -148,11 +148,29 @@ validate_conf() {
 	path_key APP_SUBDIR single
 	path_key DB_DUMP_DIR single
 	for key in WATCH_PATHS SHARED_PATHS_PRE SHARED_PATHS DB_DUMP_FILES; do path_key "$key"; done
+	if declare -F mysql_dump_import >/dev/null; then validate_db_conf; fi
 	parse_services
 	# 4 timed steps (fetch, archive, build, hook) + kill grace; per unit deploy+rollback: health, curl -m, restart timeout.
 	budget=$((4 * (STEP_TIMEOUT + 10) + 2 * ${#UNITS[@]} * (HEALTH_TIMEOUT + 105) + 300))
 	((budget <= MAX_BUDGET)) ||
 		conf_error "timeout budget ${budget}s exceeds ${MAX_BUDGET}s; lower STEP_TIMEOUT, HEALTH_TIMEOUT or units"
+}
+
+# The conf sourced hooks/mysql-dump-import.sh: require its keys. DB_CNF is checked to exist, never read.
+validate_db_conf() {
+	local key entry entries schema_re='^[A-Za-z0-9_$]+$'
+	for key in DB_DUMP_DIR DB_DUMP_FILES DB_BACKUP_SCHEMAS DB_CNF; do
+		[[ -n "${!key:-}" ]] || conf_error "$key is required with the DB hook"
+	done
+	[[ "$DB_CNF" == /* && -f "$DB_CNF" ]] || conf_error "DB_CNF must be an existing file, absolute path"
+	read -ra entries <<<"$DB_BACKUP_SCHEMAS"
+	for entry in "${entries[@]}"; do
+		[[ "$entry" =~ $schema_re ]] || conf_error "DB_BACKUP_SCHEMAS: invalid schema name"
+	done
+	read -ra entries <<<"$DB_DUMP_FILES"
+	for entry in "${entries[@]}"; do
+		[[ "$entry" == "${DB_DUMP_DIR%/}"/* ]] || conf_error "DB_DUMP_FILES: $entry is not under DB_DUMP_DIR"
+	done
 }
 
 # ---------- state and lock ----------
@@ -234,9 +252,12 @@ hold_deploy() {
 		die 1 "cannot write the held journal record"
 	write_state HOLD "$reason" || die 1 "cannot write HOLD"
 	alert CRIT "held: $reason"
-	write_state alerted_hold_at "$(date +%s)" || log "WARN could not record alerted_hold_at"
+	stamp_hold
 	exit 1
 }
+
+# Record that a HOLD alert just went out (state/alerted_hold_at), so the hourly re-alert counts from now.
+stamp_hold() { write_state alerted_hold_at "$(date +%s)" || log "WARN could not record alerted_hold_at"; }
 
 # Log an alert (secrets masked) to stderr, journald (logger) and the webhook. LEVEL is INFO, WARN or CRIT.
 alert() {
@@ -541,10 +562,11 @@ live_members() {
 	return 1
 }
 
-# Run conf function <fn> in <dir> as its own timed process group (setsid: $! is the group id), reap whatever it
-# left behind, then print its output masked. Returns the step's status.
+# Run conf function <fn> [args...] in <dir> as its own timed process group (setsid: $! is the group id), reap
+# whatever it left behind, then print its output masked. Returns the step's status.
 run_step() {
 	local fn=$1 dir=$2 raw masked pid rc=0
+	shift 2
 	raw=$(mktemp "$STATE_DIR/step.XXXXXX") || return 1
 	export PROJECT APP_ROOT STATE_DIR RELEASE_DIR NEW_SHA NEW_ID OLD_SHA OLD_ID
 	# shellcheck disable=SC2016 # $1..$3 expand in the child shell
@@ -552,7 +574,7 @@ run_step() {
 		source "$1"
 		cd "$2"
 		declare -F build >/dev/null || build() { npm ci && npm run build --if-present; }
-		"$3"' _ "$CONF" "$dir" "$fn" >"$raw" 2>&1 </dev/null &
+		"$3" "${@:4}"' _ "$CONF" "$dir" "$fn" "$@" >"$raw" 2>&1 </dev/null &
 	pid=$!
 	wait "$pid" || rc=$?
 	kill -KILL -- "-$pid" 2>/dev/null || true
@@ -926,7 +948,7 @@ hold_mode() {
 	reason=$(sanitize "${*:-held by operator}")
 	write_state HOLD "$reason" || die 1 "cannot write HOLD"
 	alert INFO "held by operator: $reason"
-	write_state alerted_hold_at "$(date +%s)" || log "WARN could not record alerted_hold_at"
+	stamp_hold
 }
 
 # --resume: refuse unless one release is consistently live (current, deployed and every configured unit pin agree),
@@ -998,6 +1020,39 @@ rollback_mode() {
 		[[ "$from" =~ ^$ID_RE$ ]] || from=''
 	fi
 	manual_rollback "$target" "$from"
+}
+
+# --import-db: forced DB hook run for the release current points at. HOLD goes first, so a crash mid-import stays
+# held; it stays held either way, so the operator checks the app, then runs --resume.
+import_db_mode() {
+	local target='' id
+	declare -F mysql_dump_import >/dev/null ||
+		die 1 "--import-db: the conf does not source hooks/mysql-dump-import.sh (no mysql_dump_import function)"
+	[[ ! -L "$APP_ROOT/current" ]] || target=$(readlink -- "$APP_ROOT/current")
+	id=${target##*/}
+	{ [[ "$target" == "$RELEASES_DIR/$id" && "$id" =~ ^$ID_RE$ ]] && release_sha "$id"; } ||
+		die 1 "nothing to import: current is not a valid release"
+	write_state HOLD "import-db of $id" || die 1 "cannot write HOLD"
+	RELEASE_DIR="$RELEASES_DIR/$id" NEW_ID=$id NEW_SHA=$RELEASE_SHA OLD_ID='' OLD_SHA=''
+	log "importing the DB from $id (${NEW_SHA:0:12})"
+	if ! run_step mysql_dump_import "$RELEASE_DIR" --force; then
+		write_state HOLD "import-db of $id failed, DB state unknown" || die 1 "cannot write HOLD"
+		alert CRIT "import-db of $id failed, DB state unknown; held until --resume"
+		stamp_hold
+		exit 1
+	fi
+	alert INFO "DB imported from $id (${NEW_SHA:0:12}); held until --resume"
+	stamp_hold
+}
+
+# --db-baseline <sha>: record state/db_imported without importing (after a manual DB restore). The commit must be
+# in repo.git, since the hook diffs against it.
+db_baseline_mode() {
+	local sha
+	sha=$(git -C "$REPO_DIR" rev-parse --verify --quiet "$1^{commit}") ||
+		die 1 "commit $1 is not in repo.git (or is ambiguous); deploy once so it is fetched"
+	write_state db_imported "$sha" || die 1 "cannot write state/db_imported"
+	log "db_imported set to ${sha:0:12}"
 }
 
 # Print state/<name> for --status: its value, "-" when absent, "invalid" or "unreadable". Never exits.
@@ -1086,7 +1141,8 @@ main() {
 	--hold) hold_mode "${MODE_ARGS[@]}" ;;
 	--resume) resume_mode ;;
 	--rollback) rollback_mode "${MODE_ARGS[@]}" ;;
-	*) die 1 "$MODE: not implemented yet (phase h)" ;;
+	--import-db) import_db_mode ;;
+	--db-baseline) db_baseline_mode "${MODE_ARGS[@]}" ;;
 	esac
 }
 

@@ -68,6 +68,38 @@ The example uses project `my-api`, app root `/srv/vm-autodeploy/my-api`, and two
    systemctl enable --now vm-autodeploy@my-api.timer
    ```
 
+### Optional: the MySQL dump hook (staging only)
+
+For staging databases rebuilt from SQL dumps kept in the repo (PLAN §9). Not for production: the import runs while the old instances still serve traffic.
+
+1. Install the `mysql` / `mysqldump` clients.
+2. Create the client options file, e.g. `/etc/vm-autodeploy/my-api.my.cnf`, owned `root:deploy-my-api`, mode 640:
+   ```
+   [client]
+   user=<db user>
+   password=<db password>
+   host=127.0.0.1
+   [mysql]
+   database=<schema>   # only if the dumps don't select their schema themselves (USE / --databases)
+   ```
+   Keep `database=` out of `[client]`: mysqldump reads that group too and rejects it.
+3. Add to the conf:
+   ```bash
+   source /opt/vm-autodeploy/hooks/mysql-dump-import.sh
+   DB_DUMP_DIR=db/dumps
+   DB_DUMP_FILES="db/dumps/schema.sql db/dumps/seed.sql"   # imported in this order, all under DB_DUMP_DIR
+   DB_BACKUP_SCHEMAS="my_api"
+   DB_CNF=/etc/vm-autodeploy/my-api.my.cnf
+   # DB_SED='s/utf8mb4_0900_ai_ci/utf8mb4_general_ci/g'    # optional rewrite before import
+   post_switch(){ mysql_dump_import; }
+   ```
+   deploy.sh refuses the conf if a DB key is missing or `DB_CNF` doesn't exist.
+4. Tell the hook what the DB currently holds, or every deploy skips the import with "baseline unknown":
+   - the DB already matches a commit: `deploy.sh my-api --db-baseline <sha>` (the commit must have been fetched, so deploy once first);
+   - otherwise import now: `deploy.sh my-api --import-db`, then `--resume` (see §4).
+
+Backups go to `APP_ROOT/shared/db-backups/` (700, files 600, last 3 kept); a backup is refused when free space is under twice the previous one. `--single-transaction` gives a consistent backup only for InnoDB tables; MyISAM tables may be backed up mid-change.
+
 ### Removing a unit from `SERVICES` later
 
 Stop and disable the unit first, then delete `APP_ROOT/state/unit.<unit>`. Otherwise its state file keeps protecting old releases, and after 8 more deploys, deploys hold with "too many unresolved releases" (INTERNALS §6).
@@ -81,6 +113,11 @@ Stop and disable the unit first, then delete `APP_ROOT/state/unit.<unit>`. Other
 - **Pause / un-pause:** `--hold "reason"` / `--resume`. A hold blocks `--tick`, `--deploy` and `--force` and re-alerts CRIT hourly.
 - **Roll back:** `--rollback` (to `previous`) or `--rollback <id>`. It holds first, makes that release live on every unit, records it as deployed and rejects the commit rolled back from. Run `--resume` once a fix has landed.
 - **Held deploy:** `--resume` refuses while `current` isn't the deployed release or a unit pin is unresolved. Make one release live first: `--rollback <deployed id>` to go back, or `--rollback <held id>` to keep the new one. A held *first* deploy whose release is broken: stop the units, delete `APP_ROOT/current` and `state/unit.*`, then `--resume`.
+- **DB hook:** an import failure (or a crash during one) holds the deploy with the link on the new release and no restarts, because the DB state is unknown. Fix the cause or restore the DB from `shared/db-backups/` (`gunzip -c <file> | mysql --defaults-extra-file=<DB_CNF>`), then either:
+  - `--import-db` (imports the release `current` points at), then `--rollback <that id>` to restart the units onto it, then `--resume`; or
+  - after a manual restore to an older state, `--db-baseline <sha of that state>`, then `--rollback <deployed id>` and `--resume`. That rollback rejects the held commit: push a fix or use `--force` to retry it.
+
+  `--import-db` always leaves the project held, even on success: check the app, then `--resume`.
 - **Webhook alerts:** set `ALERT_WEBHOOK_FILE` in the conf to a file holding exactly one `https://…` incoming-webhook URL and a final newline, owned by `deploy-my-api` mode 600 (or `root:deploy-my-api` 640), and not a symlink. Never put the URL in the conf itself.
 - **After a crash, reboot or killed run:** nothing to do by hand. The next run (timer or manual) reads `state/journal` and recovers first, even if the project is disabled or inside its poll interval: an interrupted build is cleaned up, an interrupted switch or restart is rolled back, an interrupted commit is finished, and anything after `post_switch` is held. A deploy rolled back this way marks its commit rejected; push a new commit or run `--force` to retry it. "corrupt state" means the journal disagrees with the files, and a human must look.
 - **Exit codes:** 0 ok, skipped, or busy tick; 1 failure or refusal; 64 usage; 75 busy (manual).
@@ -90,9 +127,9 @@ Stop and disable the unit first, then delete `APP_ROOT/state/unit.<unit>`. Other
 The suite needs Linux: bash ≥ 5, GNU coreutils, util-linux `flock` and `setsid`, procps, git, and shellcheck for linting. On a stock Ubuntu 24.04 box only shellcheck is missing (`apt install shellcheck`). The suite refuses to run as root.
 
 ```bash
-bash test/test.sh                  # all cases (~4 min)
+bash test/test.sh                  # all cases (~5 min)
 bash test/test.sh first_deploy_ok  # one case (function name without t_)
-shellcheck -x deploy.sh test/test.sh test/stubs/_lib.sh test/stubs/{sudo,systemctl,curl,mysql,mysqldump,npm,logger,id,ssh}
+shellcheck -x deploy.sh hooks/mysql-dump-import.sh test/test.sh test/stubs/_lib.sh test/stubs/{sudo,systemctl,curl,mysql,mysqldump,npm,logger,id,ssh}
 ```
 
 Exit codes: 0 all passed, 1 any failure, 77 prerequisites missing.

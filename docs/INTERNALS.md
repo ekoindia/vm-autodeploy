@@ -2,23 +2,22 @@
 
 How `deploy.sh` works, for maintainers. The spec and rationale live in [PLAN.md](PLAN.md); this file describes the code as built. Operators should read the README instead.
 
-**Build status:** phases a–g are done: harness, sanity checks and lock, fetch and decide, build, switch, restart, rollback, commit and prune, recovery of interrupted deploys, operator modes (`--hold`, `--resume`, `--rollback`, `--status`) and webhook alerts. Still to come:
-- h: the MySQL dump hook, with `--import-db` and `--db-baseline`;
+**Build status:** phases a–h are done: harness, sanity checks and lock, fetch and decide, build, switch, restart, rollback, commit and prune, recovery of interrupted deploys, operator modes (`--hold`, `--resume`, `--rollback`, `--status`, `--import-db`, `--db-baseline`), webhook alerts and the MySQL dump hook. Still to come:
 - i: `install.sh` and the systemd units.
 
 ## 1. Shape of the script
 
-One bash file, about 1,000 lines once complete. It runs with `set -Eeuo pipefail` and `umask 022`. It's organised in sections, in this order:
+One bash file, about 1,150 lines, plus the optional `hooks/mysql-dump-import.sh` (§11). It runs with `set -Eeuo pipefail` and `umask 022`. It's organised in sections, in this order:
 
 | Section | Main functions |
 |---|---|
-| arguments and conf | `parse_args`, `check_trusted_path`, `load_conf`, `validate_conf`, `parse_services` |
-| state and lock | `write_state`, `read_lines`, `read_state`, `release_sha`, `journal`, `clear_state`, `sanitize`, `hold_deploy`, `alert`, `send_webhook`, `alert_throttled`, `take_lock` |
+| arguments and conf | `parse_args`, `check_trusted_path`, `load_conf`, `validate_conf`, `validate_db_conf`, `parse_services` |
+| state and lock | `write_state`, `read_lines`, `read_state`, `release_sha`, `journal`, `clear_state`, `sanitize`, `hold_deploy`, `stamp_hold`, `alert`, `send_webhook`, `alert_throttled`, `take_lock` |
 | fetch and decide | `hold_reason`, `check_hold`, `tick_gate`, `fetch`, `load_current`, `decide` |
 | reconcile | `reconcile`, `recover_building`, `recover_deploy`, `recover_rollback`, `recover_held` |
 | build | `inside`, `mask`, `run_step`, `check_commit`, `link_shared`, `build_release` |
 | switch, restart, rollback, commit, prune | `pin_unit`, `pin_all`, `switch_to`, `health_ok`, `restart_unit`, `deploy_failed`, `restore_release`, `rollback_deploy`, `prune`, `commit_release`, `deploy_release` |
-| operator modes | `is_configured`, `warn_db_newer`, `hold_mode`, `resume_mode`, `manual_rollback`, `rollback_mode`, `status_value`, `show_status` |
+| operator modes | `is_configured`, `warn_db_newer`, `hold_mode`, `resume_mode`, `manual_rollback`, `rollback_mode`, `import_db_mode`, `db_baseline_mode`, `status_value`, `show_status` |
 | main | `main` |
 
 **Test seams:** three lines near the top are fixed in the installed tool and patched only in the test suite's copy:
@@ -52,7 +51,7 @@ There's no environment variable that changes them. `fault <id>` calls `test_hook
    - `state/lock_owner` records the holder.
 7. `git init --bare repo.git` on the first run.
 8. **`reconcile`:** removes leftover raw step logs (`state/step.*`, `state/mask.*`), then acts on the journal (§5). It runs before the HOLD check and the tick gate, so a disabled or interval-gated tick still recovers. A recovery that rolls back or holds exits 1 here.
-9. Modes `--hold`, `--resume` and `--rollback` branch off here (§10). For the deploy modes, **`check_hold`:** if `state/HOLD` exists, re-alert CRIT at most hourly, log it (masked) and exit 0.
+9. Modes `--hold`, `--resume`, `--rollback`, `--import-db` and `--db-baseline` branch off here (§10). For the deploy modes, **`check_hold`:** if `state/HOLD` exists, re-alert CRIT at most hourly, log it (masked) and exit 0.
 10. **`tick_gate`** (tick only): `ENABLED=no`, or less than `POLL_INTERVAL` since `last_poll` → exit 0 quietly.
 11. **`fetch`:**
     - `timeout -k 10 $STEP_TIMEOUT git fetch --no-tags -- "$REPO" +refs/heads/B:refs/heads/B`, with pinned ssh options and `GIT_TERMINAL_PROMPT=0`;
@@ -91,6 +90,7 @@ Every write goes through `write_state`: tmp file → fsync → `fault tmp:<name>
 | `alerted_<key>_at` | epoch of the last alert for `fetch` / `build` / `hold` | treated as absent |
 | `lock_owner` | `pid=… since=…` | "owner unknown" |
 | `unit.<unit>` | 1–8 release ids, target first (intent, §6) | corrupt → abort before switching; prune skipped |
+| `db_imported` | sha whose dumps the DB holds; written by the DB hook (its own tmp/fsync/rename, §11) or `--db-baseline` | hook fails (deploy held); `--status` prints `invalid` |
 | `journal` | one record (§4), ≤ 1 KiB | "corrupt state: journal", exit 1, nothing touched |
 
 Release ids look like `<sha12>-<UTC yyyymmddTHHMMSS>-<4 hex>`. Each release has a `.release` file of exactly three lines: `sha=`, `id=` (equal to the directory name), `built_at=`.
@@ -164,8 +164,10 @@ Every alert line is masked first, then goes to stderr, `logger -t vm-autodeploy`
 `build` (and `post_switch`) run as:
 
 ```bash
-PATH="$NODE_BIN:$PATH" setsid timeout -k 10 "$STEP_TIMEOUT" bash -c 'source conf; cd dir; <fn>' &
+PATH="$NODE_BIN:$PATH" setsid timeout -k 10 "$STEP_TIMEOUT" bash -c 'source conf; cd dir; <fn> [args]' &
 ```
+
+`run_step <fn> <dir> [args...]` passes the extra args to the function (`--import-db` uses it for `mysql_dump_import --force`), so no flag travels through the environment.
 
 - **Its own process group:** `setsid` makes the step's pid also its process-group id.
 - **Reaping:** after `wait`, `kill -KILL -- -<pid>` removes anything the step left behind. If a live (non-zombie) member remains after 5s, the step has failed.
@@ -189,11 +191,27 @@ All take the lock and run `reconcile` first, so they never act on a half-finishe
 - **`--hold [reason]`** (`hold_mode`): HOLD = `sanitize(reason)` (masked, journal-safe chars, ≤ 200); INFO alert; the journal is untouched.
 - **`--resume`** (`resume_mode`): refuses unless `current` → `releases/<deployed>` (both absent when never deployed) and each configured unit's pin is absent or exactly `<deployed>`. Then WARNs for stale `unit.*` files and a DB newer than the deployed sha, writes journal `done`, clears `alerted_hold_at`, removes HOLD. A crash between steps leaves HOLD in place, so it's safe to run again.
 - **`--rollback [id]`** (`rollback_mode` → `manual_rollback`): HOLD first, journal `op=rollback phase=rolling-back old=<target> new=<from>`, `restore_release` (the same pin + switch + restart + health path as `rollback_deploy`), then ref, `deployed`, `rejected=<from's sha>` when it differs, journal `done`, `warn_db_newer`, WARN. `recover_rollback` replays it after a crash.
+- **`--import-db`** (`import_db_mode`): needs `mysql_dump_import` defined by the conf. Target = the release `current` points at (a valid release, else exit 1, nothing written). HOLD `import-db of <id>` first, then `run_step mysql_dump_import <release> --force` with `RELEASE_DIR/NEW_ID/NEW_SHA` set to it and `OLD_*` empty. Success → INFO; failure → HOLD `import-db of <id> failed, DB state unknown`, CRIT, exit 1. Both stamp `alerted_hold_at`, and it stays held. No journal record: HOLD-first is the crash guard.
+- **`--db-baseline <sha>`** (`db_baseline_mode`): `parse_args` already required 7–40 hex; `git rev-parse --verify --quiet "<sha>^{commit}"` in repo.git resolves it (unknown or ambiguous → exit 1), then `write_state db_imported`.
 - **`--status`** (`show_status`): runs before `mkdir`, the lock and `reconcile`, and never sets `POLL_ATTEMPTED`, so nothing is written. `status_value` reads each field in a subshell, so an unreadable file prints `unreadable` instead of exiting.
 
 Held deploy, operator procedure: `--status` to see where the link and pins are, then `--rollback <deployed id>` (back) or `--rollback <held id>` (forward), then `--resume` once the cause is fixed.
 
-## 11. Tests
+## 11. DB hook (`hooks/mysql-dump-import.sh`)
+
+A sourced file defining `mysql_dump_import [--force]` and its `_db_*` helpers. It runs only inside a step (conf `post_switch(){ mysql_dump_import; }`, or `--import-db`), so it gets the step's process group, timeout, masked output and `PATH=$NODE_BIN:$PATH`. It sets `local -; set -o pipefail` and checks every command explicitly, because it's often called where errexit is off. `validate_db_conf` in deploy.sh checks its conf keys at load.
+
+| Helper | Does |
+|---|---|
+| `_db_should_import` | 0 import, 1 skip (prints WARN "baseline unknown" or "skip: no dump changes since …"), 2 error. Strict `db_imported` read, then `git diff --quiet <base> NEW_SHA -- DB_DUMP_DIR` in `repo.git` |
+| `_db_check_files` | every dump `readlink -f`s to a regular file inside the release |
+| `_db_backup` | `shared/db-backups` (700), free space ≥ 2× the newest backup, `mysqldump … --databases … \| gzip` to `.partial.*` (removed on failure), rename to `<ts>-<mktemp suffix>.sql.gz`, keep it + the 2 newest older ones |
+| `_db_import_files` | per file: optional `sed --sandbox` to `state/step.*`, then `mysql --defaults-extra-file=$DB_CNF <file` |
+| `_db_record` | `db_imported=NEW_SHA` (tmp, fsync, rename, dir fsync), only after every import |
+
+Every failure prints `mysql_dump_import: <what>` and returns 1; the deploy then holds at `importing` (§7). `DB_CNF` only ever appears as `--defaults-extra-file=<path>` in the client argv; the tool never reads it.
+
+## 12. Tests
 
 - **Runner:** `test/test.sh` runs each `t_*` case in a fresh `bash` process and a fresh dir under `test/tmp/`.
 - **Stubs:** `test/stubs/` shadow `sudo systemctl curl mysql mysqldump npm logger id ssh`, and a case aborts unless every one of them is a stub.
@@ -202,6 +220,7 @@ Held deploy, operator procedure: `--status` to see where the link and pins are, 
   - `systemctl` records which release a unit runs (`running.<u>`). Its `F` mode means the restart took effect but the command still reported failure;
   - `curl` derives its health result from the running release's `health.<unit>` file, `curl_force`, or `curl.seq`. `T` means timeout.
 - **Fault injection:** `DIE_AT=<point>` kills the patched copy with SIGKILL at a fault point; `FAIL_AT=<point>` makes it fail there.
+- **DB hook tests** (`t_db_*`, `t_import_db_*`) source the real hook. A fake `df` (free space) or a slow fake `mysql` (crash mid-import) goes in the fixture's `node/bin`, which is first on the step's PATH, so no extra stubs are needed.
 - **Recovery tests** (`t_recover_*`) kill at each fault point, check the next run converges, then require a further run to change nothing (`assert_noop_rerun` compares a snapshot of state, link, releases, refs and restarts). Double crashes arm a second `DIE_AT` in the recovery run. Group kills start deploy.sh under `setsid` and kill the whole process group (plus the hook's own group), like the unit's control-group kill.
 
 Point names used so far:

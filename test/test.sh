@@ -376,7 +376,7 @@ t_usage() {
 	assert_rc 64
 	assert_grep "$OUT" 'usage'
 	local args
-	for args in "test --bogus" "test --db-baseline" "test --tick extra" "test --resume extra" "test --rollback a b"; do
+	for args in "test --bogus" "test --db-baseline" "test --db-baseline xyz" "test --db-baseline 0123ab" "test --import-db extra" "test --tick extra" "test --resume extra" "test --rollback a b"; do
 		# shellcheck disable=SC2086 # word splitting intended
 		run_deploy $args
 		[[ "$RC" == 64 ]] || fail "args [$args]: expected 64, got $RC"
@@ -2787,6 +2787,361 @@ t_hook_masks_secrets() {
 	for f in "$OUT" "$STUB_STATE/journal.log" "$STUB_STATE/alerts" "$STUB_LOG"; do
 		assert_no_grep "$f" 'hunter2|abc123|u:p@'
 	done
+}
+
+# ---------- phase h: MySQL dump-import hook, --import-db, --db-baseline ----------
+
+# Print the conf lines that wire up the DB hook (creates the placeholder cnf, never read by the tool).
+db_conf() {
+	: >"$ETC/test-db.cnf"
+	printf 'source %q\n' "$ROOT_DIR/hooks/mysql-dump-import.sh"
+	echo 'DB_DUMP_DIR=db/dumps'
+	echo 'DB_DUMP_FILES="db/dumps/schema.sql db/dumps/seed.sql"'
+	echo 'DB_BACKUP_SCHEMAS="my_db other_db"'
+	printf 'DB_CNF=%q\n' "$ETC/test-db.cnf"
+	echo 'post_switch() { mysql_dump_import; }'
+}
+
+# Commit the two fixture dumps to origin.
+db_origin() {
+	origin_commit db/dumps/schema.sql 'CREATE TABLE a (c varchar(9)) COLLATE utf8mb4_0900_ai_ci;' >/dev/null
+	origin_commit db/dumps/seed.sql "INSERT INTO a VALUES ('x');" >/dev/null
+}
+
+# Print how many stub calls match <regex>.
+calls() { grep -cE -- "$1" "$STUB_LOG" || true; }
+
+# Print the backup file names, sorted.
+backups() { find "$APP_ROOT/shared/db-backups" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | sort; }
+
+# Set state/db_imported to the sha of release <id>.
+baseline_at() { release_sha_of "$1" >"$APP_ROOT/state/db_imported"; }
+
+# Put a fake slow mysql first on the step PATH: records its process group, then sleeps.
+slow_mysql() {
+	printf '#!/bin/bash\nps -o pgid= -p $$ > %q\nsleep 30\n' "$CASE_DIR/mysqlpg" >"$CASE_DIR/node/bin/mysql"
+	chmod +x "$CASE_DIR/node/bin/mysql"
+}
+
+# Start deploy.sh <mode> in its own process group, wait until the slow mysql runs, kill both groups.
+kill_mid_import() {
+	local pid mysqlpg
+	setsid "$BASH" "$CASE_DIR/deploy.sh" test "$1" >"$CASE_DIR/killed.out" 2>&1 &
+	pid=$!
+	wait_for "$CASE_DIR/mysqlpg" '[0-9]'
+	mysqlpg=$(tr -d ' ' <"$CASE_DIR/mysqlpg")
+	kill -KILL -- "-$pid" "-$mysqlpg"
+	wait "$pid" 2>/dev/null || true
+	rm -f "$CASE_DIR/node/bin/mysql" "$CASE_DIR/mysqlpg"
+}
+
+t_db_conf_validation() {
+	make_deploy
+	assert_conf_ok "$(db_conf)"
+	assert_conf_refused DB_CNF "$(db_conf)" 'DB_CNF='
+	assert_conf_refused DB_CNF "$(db_conf)" 'DB_CNF=relative.cnf'
+	assert_conf_refused DB_CNF "$(db_conf)" "DB_CNF=$CASE_DIR/missing.cnf"
+	assert_conf_refused DB_DUMP_DIR "$(db_conf)" 'DB_DUMP_DIR='
+	assert_conf_refused DB_DUMP_FILES "$(db_conf)" 'DB_DUMP_FILES='
+	assert_conf_refused DB_DUMP_FILES "$(db_conf)" 'DB_DUMP_FILES="db/dumps/schema.sql other/seed.sql"'
+	assert_conf_refused DB_BACKUP_SCHEMAS "$(db_conf)" 'DB_BACKUP_SCHEMAS='
+	assert_conf_refused DB_BACKUP_SCHEMAS "$(db_conf)" 'DB_BACKUP_SCHEMAS="my_db -x"'
+	assert_conf_ok 'DB_CNF=relative.cnf' 'DB_BACKUP_SCHEMAS="-x"'
+	# A function exported by the caller must not pass for the sourced hook.
+	write_conf
+	# shellcheck disable=SC2317 # runs only if deploy.sh wrongly imports it
+	mysql_dump_import() { echo fake; }
+	export -f mysql_dump_import
+	run_deploy test --import-db
+	export -n -f mysql_dump_import
+	assert_rc 1
+	assert_grep "$OUT" 'does not source .*mysql-dump-import\.sh'
+	assert_no_grep "$OUT" fake
+}
+
+t_db_unknown_baseline() {
+	db_origin
+	write_conf "$(db_conf)"
+	make_deploy
+	deploy_ok >/dev/null
+	assert_grep "$OUT" 'WARN baseline unknown: restore the DB, then --db-baseline <sha>, or run --import-db'
+	assert_eq "$(calls '^mysql')" 0
+	assert_no_file "$APP_ROOT/state/db_imported"
+	assert_grep "$APP_ROOT/state/journal" ' phase=done '
+}
+
+t_db_unchanged_skips() {
+	db_origin
+	write_conf "$(db_conf)"
+	make_deploy
+	local a
+	a=$(deploy_ok)
+	baseline_at "$a"
+	origin_commit app.js v2 >/dev/null
+	: >"$STUB_LOG"
+	deploy_ok >/dev/null
+	assert_grep "$OUT" 'skip: no dump changes since '
+	assert_eq "$(calls '^mysql')" 0
+	assert_eq "$(state db_imported)" "$(release_sha_of "$a")"
+}
+
+t_db_changed_imports() {
+	db_origin
+	write_conf "$(db_conf)"
+	make_deploy
+	local a b new cnf="$ETC/test-db.cnf" dir="$APP_ROOT/shared/db-backups" file
+	a=$(deploy_ok)
+	baseline_at "$a"
+	: >"$STUB_LOG"
+	new=$(origin_commit db/dumps/seed.sql "INSERT INTO a VALUES ('y');")
+	b=$(deploy_ok)
+	assert_eq "$(grep '^mysqldump' "$STUB_LOG")" \
+		"mysqldump --defaults-extra-file=$cnf --single-transaction --routines --databases my_db other_db"
+	assert_eq "$(grep '^mysql ' "$STUB_LOG")" "mysql --defaults-extra-file=$cnf"$'\n'"mysql --defaults-extra-file=$cnf"
+	assert_eq "$(<"$STUB_STATE/mysql.in")" \
+		"CREATE TABLE a (c varchar(9)) COLLATE utf8mb4_0900_ai_ci;"$'\n'"INSERT INTO a VALUES ('y');"
+	assert_eq "$(backups | wc -l)" 1
+	file="$dir/$(backups)"
+	[[ "$(backups)" =~ ^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9]{6}\.sql\.gz$ ]] || fail "backup name: $(backups)"
+	assert_eq "$(stat -c %a "$file")" 600
+	assert_eq "$(stat -c %a "$dir")" 700
+	gzip -t "$file" || fail "backup is not valid gzip"
+	gzip -dc "$file" | grep -q 'stub dump' || fail "backup lacks the dump"
+	assert_eq "$(state db_imported)" "$new"
+	assert_eq "$(state deployed)" "$b"
+	assert_grep "$APP_ROOT/state/journal" ' phase=done .* hook=yes '
+	assert_grep "$OUT" 'imported 2 dump file'
+	assert_eq "$(find "$dir" "$APP_ROOT/state" -name '.partial.*' -o -name 'step.*' | wc -l)" 0
+}
+
+t_db_sed_and_keep3() {
+	db_origin
+	write_conf "$(db_conf)" "DB_SED='s/utf8mb4_0900_ai_ci/utf8mb4_general_ci/g'"
+	make_deploy
+	local a dir="$APP_ROOT/shared/db-backups" seed
+	a=$(deploy_ok)
+	baseline_at "$a"
+	mkdir -p "$dir"
+	for seed in 20200101T000000Z-aaaaaa 20200102T000000Z-bbbbbb 20200103T000000Z-cccccc; do echo old >"$dir/$seed.sql.gz"; done
+	origin_commit db/dumps/schema.sql 'CREATE TABLE a (c int) COLLATE utf8mb4_0900_ai_ci;' >/dev/null
+	deploy_ok >/dev/null
+	assert_grep "$STUB_STATE/mysql.in" 'COLLATE utf8mb4_general_ci;'
+	assert_no_grep "$STUB_STATE/mysql.in" '0900'
+	assert_eq "$(backups | wc -l)" 3
+	assert_eq "$(backups | head -n 2 | paste -sd' ' -)" "20200102T000000Z-bbbbbb.sql.gz 20200103T000000Z-cccccc.sql.gz"
+	# Odd names that sort after the new backup must not evict it.
+	rm -f "$dir"/*
+	for seed in 99991231T235959Z-aaaaaa 99991231T235959Z-bbbbbb 99991231T235959Z-cccccc; do echo old >"$dir/$seed.sql.gz"; done
+	origin_commit db/dumps/schema.sql 'CREATE TABLE a (c bigint);' >/dev/null
+	deploy_ok >/dev/null
+	assert_eq "$(backups | wc -l)" 3
+	assert_no_file "$dir/99991231T235959Z-aaaaaa.sql.gz"
+	assert_eq "$(backups | grep -vc '^9999')" 1
+}
+
+t_db_import_fails_holds() {
+	db_origin
+	write_conf "$(db_conf)"
+	make_deploy
+	local a
+	a=$(deploy_ok)
+	baseline_at "$a"
+	printf '0\n1\n' >"$STUB_STATE/mysql.seq"
+	: >"$STUB_LOG"
+	origin_commit db/dumps/seed.sql "INSERT INTO a VALUES ('y');" >/dev/null
+	run_deploy test --deploy
+	assert_rc 1
+	assert_held importing
+	[[ "$(live_id)" != "$a" ]] || fail "link should stay on the new release"
+	assert_eq "$(calls '^systemctl restart')" 0
+	assert_eq "$(state db_imported)" "$(release_sha_of "$a")"
+	assert_grep "$STUB_STATE/journal.log" '\[CRIT\]'
+	: >"$STUB_LOG"
+	run_deploy test --deploy
+	assert_rc 0
+	assert_eq "$(calls '^mysql')" 0
+}
+
+t_db_backup_fails_holds() {
+	db_origin
+	write_conf "$(db_conf)"
+	make_deploy
+	local a dir="$APP_ROOT/shared/db-backups"
+	a=$(deploy_ok)
+	baseline_at "$a"
+	echo 2 >"$STUB_STATE/mysqldump.seq"
+	origin_commit db/dumps/seed.sql "INSERT INTO a VALUES ('y');" >/dev/null
+	: >"$STUB_LOG"
+	run_deploy test --deploy
+	assert_rc 1
+	assert_held importing
+	assert_eq "$(calls '^mysql ')" 0
+	assert_eq "$(backups | wc -l)" 0
+	# Not enough free space for twice the last backup: no dump attempted.
+	clear_hold
+	head -c 1000 /dev/zero >"$dir/20200101T000000Z-aaaaaa.sql.gz"
+	printf '#!/bin/sh\nprintf " Avail\\n1500\\n"\n' >"$CASE_DIR/node/bin/df"
+	chmod +x "$CASE_DIR/node/bin/df"
+	: >"$STUB_LOG"
+	run_deploy test --deploy
+	assert_rc 1
+	assert_held importing
+	assert_grep "$OUT" 'not enough free space'
+	assert_eq "$(calls '^mysql')" 0
+	assert_eq "$(backups)" 20200101T000000Z-aaaaaa.sql.gz
+}
+
+t_db_refusals_hold() {
+	db_origin
+	write_conf "$(db_conf)"
+	make_deploy
+	local a
+	a=$(deploy_ok)
+	echo garbage >"$APP_ROOT/state/db_imported"
+	origin_commit db/dumps/seed.sql "INSERT INTO a VALUES ('y');" >/dev/null
+	: >"$STUB_LOG"
+	run_deploy test --deploy
+	assert_rc 1
+	assert_held importing
+	assert_grep "$OUT" 'db_imported is invalid'
+	assert_eq "$(calls '^mysql')" 0
+	# A baseline sha repo.git doesn't have: the diff fails, which holds rather than guessing.
+	clear_hold
+	printf '%040d\n' 0 >"$APP_ROOT/state/db_imported"
+	run_deploy test --deploy
+	assert_rc 1
+	assert_held importing
+	assert_eq "$(calls '^mysql')" 0
+	# A dump that is a repo symlink to a file outside the release is refused before the DB is touched.
+	clear_hold
+	baseline_at "$a"
+	echo 'SECRET-CONTENT' >"$CASE_DIR/outside.sql"
+	ln -sfn "$CASE_DIR/outside.sql" "$ORIGIN/db/dumps/seed.sql"
+	git -C "$ORIGIN" add db/dumps/seed.sql
+	git -C "$ORIGIN" commit -q -m symlink
+	run_deploy test --deploy
+	assert_rc 1
+	assert_held importing
+	assert_grep "$OUT" 'db/dumps/seed\.sql'
+	assert_no_grep "$OUT" SECRET-CONTENT
+	assert_eq "$(calls '^mysql')" 0
+}
+
+t_db_kill_during_import() {
+	db_origin
+	write_conf "$(db_conf)"
+	make_deploy
+	local a
+	a=$(deploy_ok)
+	baseline_at "$a"
+	origin_commit db/dumps/seed.sql "INSERT INTO a VALUES ('y');" >/dev/null
+	slow_mysql
+	kill_mid_import --deploy
+	assert_grep "$APP_ROOT/state/journal" ' phase=importing '
+	: >"$STUB_LOG"
+	run_deploy test --deploy
+	assert_rc 1
+	assert_held importing
+	assert_eq "$(calls '^mysql')" 0
+	assert_eq "$(state db_imported)" "$(release_sha_of "$a")"
+	assert_noop_rerun
+}
+
+t_import_db_mode() {
+	db_origin
+	write_conf "$(db_conf)"
+	make_deploy
+	local a b
+	run_deploy test --import-db
+	assert_rc 1
+	assert_grep "$OUT" 'nothing to import'
+	assert_no_file "$APP_ROOT/state/HOLD"
+	a=$(deploy_ok)
+	baseline_at "$a"
+	: >"$STUB_LOG"
+	run_deploy test --import-db
+	assert_rc 0
+	assert_eq "$(calls '^mysqldump')" 1
+	assert_eq "$(calls '^mysql ')" 2
+	assert_eq "$(state db_imported)" "$(release_sha_of "$a")"
+	assert_eq "$(state HOLD)" "import-db of $a"
+	assert_grep "$STUB_STATE/journal.log" "\[INFO\] .*DB imported from $a .*held until --resume"
+	run_deploy test --resume
+	assert_rc 0
+	assert_no_file "$APP_ROOT/state/HOLD"
+	# Failure: held with the reason, CRIT.
+	echo 1 >"$STUB_STATE/mysql.seq"
+	run_deploy test --import-db
+	assert_rc 1
+	assert_grep "$APP_ROOT/state/HOLD" "^import-db of $a failed"
+	assert_grep "$STUB_STATE/journal.log" "\[CRIT\] .*import-db of $a failed"
+	run_deploy test --resume
+	assert_rc 0
+	# A deploy held at importing: --import-db imports the new (current) release, then roll forward and resume.
+	echo 1 >"$STUB_STATE/mysql.seq"
+	origin_commit db/dumps/seed.sql "INSERT INTO a VALUES ('y');" >/dev/null
+	run_deploy test --deploy
+	assert_rc 1
+	assert_held importing
+	b=$(live_id)
+	[[ "$b" != "$a" ]] || fail "link should be on the new release"
+	run_deploy test --import-db
+	assert_rc 0
+	assert_eq "$(state db_imported)" "$(release_sha_of "$b")"
+	run_deploy test --rollback "$b"
+	assert_rc 0
+	run_deploy test --resume
+	assert_rc 0
+	assert_eq "$(state deployed)" "$b"
+}
+
+t_import_db_crash() {
+	db_origin
+	write_conf "$(db_conf)"
+	make_deploy
+	local a
+	a=$(deploy_ok)
+	baseline_at "$a"
+	: >"$STUB_LOG"
+	run env DIE_AT=write:HOLD "$BASH" "$CASE_DIR/deploy.sh" test --import-db
+	assert_rc 137
+	assert_file "$APP_ROOT/state/HOLD"
+	assert_eq "$(calls '^mysql')" 0
+	run_deploy test --resume
+	assert_rc 0
+	slow_mysql
+	kill_mid_import --import-db
+	assert_file "$APP_ROOT/state/HOLD"
+	: >"$STUB_LOG"
+	origin_commit app.js v2 >/dev/null
+	run_deploy test --deploy
+	assert_rc 0
+	assert_grep "$OUT" "held: import-db of $a"
+	assert_eq "$(calls '^mysql')" 0
+	assert_eq "$(state deployed)" "$a"
+}
+
+t_db_baseline_mode() {
+	db_origin
+	write_conf "$(db_conf)"
+	make_deploy
+	local tip
+	deploy_ok >/dev/null
+	tip=$(origin_tip)
+	run_deploy test --db-baseline "$(printf '%040d' 0)"
+	assert_rc 1
+	assert_grep "$OUT" 'not in repo\.git'
+	assert_no_file "$APP_ROOT/state/db_imported"
+	run_deploy test --db-baseline "${tip:0:10}"
+	assert_rc 0
+	assert_grep "$OUT" "db_imported set to ${tip:0:12}"
+	assert_eq "$(state db_imported)" "$tip"
+	assert_no_file "$APP_ROOT/state/HOLD"
+	origin_commit app.js v2 >/dev/null
+	: >"$STUB_LOG"
+	deploy_ok >/dev/null
+	assert_grep "$OUT" 'skip: no dump changes'
+	assert_eq "$(calls '^mysql')" 0
 }
 
 # ---------- runner ----------

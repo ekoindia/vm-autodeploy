@@ -200,8 +200,8 @@ Modes:
 | `--force` | rebuild and deploy the tip even if it's unchanged or rejected; always a **new** id |
 | `--rollback [id]` | default target: previous release |
 | `--hold [reason]` / `--resume` | pause / un-pause deploys |
-| `--import-db` | run the DB hook once (phase h, with the hook) |
-| `--db-baseline <sha>` | record `db_imported` without importing, after a manual restore (phase h) |
+| `--import-db` | run the DB hook once, forced, for the release `current` points at; holds first and stays held |
+| `--db-baseline <sha>` | record `db_imported` without importing, after a manual restore |
 | `--status` | print state |
 
 **Every mode except `--status` takes the same `flock -E 75 -w 5 state/.lock`.** Busy → exit 0 (tick) or exit 75 (manual). Any other lock failure is an error (exit 1), never "busy". The holder writes `state/lock_owner` (`pid=… since=<epoch>`). A busy run reports it, warns when it's older than an hour, and treats a malformed or future value as "owner unknown" (the file is parsed strictly, never evaluated). Child processes inherit the lock fd on purpose: if `deploy.sh` dies, a surviving build or hook keeps the lock until its `timeout` kills it.
@@ -295,6 +295,13 @@ Flow for `--tick` / `--deploy` / `--force`:
 
 **`--resume`:** clears HOLD only when one release is consistently live: `current` points at `releases/<deployed>` (both absent when nothing was ever deployed), and every configured unit's `unit.<u>` is absent or exactly `<deployed>`. Otherwise it refuses (exit 1, nothing changed) and says: make one release live with `--rollback <id>`, then `--resume`. A held first deploy therefore needs `--rollback <its id>`, or, if that release is broken, a manual cleanup (stop the units, delete `current` and `state/unit.*`). Stale `unit.*` files and a DB newer than the deployed release get a WARN each. Then, in this order: journal `done`, clear `alerted_hold_at`, remove HOLD. Not held → "not held", exit 0.
 
+**`--import-db`:** needs a conf that sources the DB hook (§9), else exit 1. Imports the dumps of the release `current` points at (not `deployed`: after a deploy held at `importing`, `current` is the new release whose code expects the new dumps). `current` must be a symlink to a valid release, else exit 1 with nothing written.
+- Writes HOLD (`import-db of <id>`) **first**, so a crash mid-import stays held. No journal record: like `--rollback`'s pre-journal window, there's nothing to redo automatically.
+- Runs `mysql_dump_import --force` as a step (same containment and masking as `post_switch`): backup, import, `db_imported=<its sha>`, ignoring the baseline.
+- Success → INFO; failure → HOLD reason `import-db of <id> failed, DB state unknown`, CRIT, exit 1. **Stays held either way**: the operator checks the app, then `--resume` (after a held deploy: `--rollback <id>` first, which restarts the units onto it).
+
+**`--db-baseline <sha>`:** the argument must be 7–40 lowercase hex (else usage, 64) and resolve to a commit in `repo.git` (else exit 1; deploy once so it's fetched), because the hook diffs against it. Writes `db_imported=<full sha>`. No HOLD change, no alert.
+
 **Alerts:** every alert line is masked (§4 patterns) before it reaches stderr, journald and the webhook. With `ALERT_WEBHOOK_FILE`, POST `{"text":"[LEVEL] <host> <p>: <msg>"}` with `curl -q -s -m 5 -K -` (URL on stdin, never in argv or logs). The file must hold exactly one newline-terminated `http(s)://` URL with no quotes, backslashes, spaces or control characters, else "webhook skipped". The body escapes `\`, `"` and every control byte (`\u00XX`), byte-wise. Failures are logged and non-fatal. With no webhook, alerts go to journald only. Levels: INFO = deployed or `--hold`, WARN = build/fetch failure or rollback, CRIT = HOLD. HOLD re-alerts at most hourly; the CRIT sent when a deploy holds counts as that hour's alert.
 
 **Downtime, honestly:**
@@ -317,16 +324,23 @@ Conf variables:
 | `DB_CNF` | `--defaults-extra-file` path (`root:deploy-<p>` 640) |
 | `DB_SED` | optional `sed` expression applied to each dump before import, e.g. collation rewrites for an older MySQL |
 
-Behavior:
-- **Baseline:**
+Conf checks (when the conf sources the hook, at load, so a broken DB conf never starts a deploy): `DB_DUMP_DIR`, `DB_DUMP_FILES`, `DB_BACKUP_SCHEMAS` and `DB_CNF` are required; `DB_CNF` is an absolute path to an existing file (checked, never read); schema names match `[A-Za-z0-9_$]+` (they land in mysqldump's argv); every dump file is under `DB_DUMP_DIR/` (a file outside it would never trigger an import). `load_conf` also unsets `mysql_dump_import` first, so a function exported by the caller can't pass for the hook.
+
+Behavior (`mysql_dump_import [--force]`; any failure returns non-zero, which holds the deploy at `importing`):
+- **Baseline** (skipped by `--force`, i.e. `--import-db`):
   - `db_imported` absent → skip + WARN ("baseline unknown: restore the DB, then `--db-baseline <sha>`, or run `--import-db`")
+  - read strictly (exactly `<40 hex>\n`), invalid → HOLD
   - otherwise `git diff --quiet db_imported NEW -- $DB_DUMP_DIR`: exit 0 → skip, 1 → import, error → HOLD
+- **File check before touching the DB:** each dump must resolve (`readlink -f`) to a regular file inside the release, so a repo symlink can't feed an outside file (e.g. a key) to mysql, whose error would echo it.
 - **Backup first:**
-  - `mysqldump --single-transaction --routines $DB_BACKUP_SCHEMAS` into `shared/db-backups/<ts>.sql.gz` (600, keep 3)
+  - `mysqldump --defaults-extra-file=$DB_CNF --single-transaction --routines --databases $DB_BACKUP_SCHEMAS | gzip` into `shared/db-backups/<UTC ts>-<rand>.sql.gz` (dir 700, file 600), written as `.partial.*` and renamed on success; a failed partial is removed at once, a crash leftover on the next run
+  - keep the new backup plus the 2 newest others (by name; the new one is kept by name, never by sort position)
   - check that free space is at least twice the last backup's size, else HOLD
   - `--single-transaction` is only consistent for InnoDB; MyISAM tables get a warning in the docs
-- **Import:** each file, applying `DB_SED` to a temp copy if set. Write `db_imported=NEW` **after** all imports succeed.
+- **Import:** each file in order, `mysql --defaults-extra-file=$DB_CNF < file`. With `DB_SED`, `sed --sandbox` (no `e`/`r`/`w`) writes a temp copy in `state/step.*` first, so a sed error stops before mysql starts on that file. Dumps must select their schema (`USE`, or `--databases` dumps), or `DB_CNF` sets `database=` under `[mysql]`. Write `db_imported=NEW` (tmp, fsync, rename) **after** all imports succeed.
 - The import runs while old instances still serve traffic. That's acceptable for staging, and part of why prod shouldn't use this hook.
+- `post_switch` is opaque, so a skipped import still counts as `hook=yes`: with the hook configured, a later health failure holds instead of rolling back (the conservative side).
+- mysql's stderr is kept (masked): a syntax error may echo a dump fragment, but dumps are repo content, already readable in `releases/`.
 
 ## 10. Example confs (ship in `examples/`, no secrets)
 
