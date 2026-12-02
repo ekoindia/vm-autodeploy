@@ -436,7 +436,7 @@ Coverage limits of the unprivileged suite:
 - It can't create a root-owned conf, so "root-owned conf accepted" is exercised only through root-owned ancestors (`/`, `/home`) and the staging-VM run.
 - It must run as a non-root user, from a checkout whose ancestors pass the same trust rule. It refuses otherwise and names the offending path.
 
-Integration (on a staging VM, before the first real project): a throwaway project with real systemd units, a real nginx upstream and two instances. Covers deploy, rollback, and killing the deploy unit mid-run.
+Integration (on a staging VM, before the first real project): a throwaway project with real systemd units, a real nginx upstream and two instances. Covers deploy, rollback, and killing the deploy unit mid-run. Checklist: [docs/STAGING.md](STAGING.md).
 
 ## 13. Non-goals / later
 

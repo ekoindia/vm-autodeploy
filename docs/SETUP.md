@@ -2,7 +2,7 @@
 
 How the tool is installed on a VM and how a project is added, plus how to run the test suite. Names are placeholders (`my-api`, ports 3001+). Real hostnames and confs belong in your private runbook, never in this repo.
 
-> **Status:** not ready for production. Don't install on a real VM before the staging-VM integration gate (PLAN §12) has passed.
+> **Status:** not ready for production. Don't install on a real VM before the staging-VM integration gate ([STAGING.md](STAGING.md)) has passed.
 
 ## 1. Prerequisites (Ubuntu 24.04+)
 
@@ -112,7 +112,10 @@ For staging databases rebuilt from SQL dumps kept in the repo (PLAN §9). Not fo
    post_switch(){ mysql_dump_import; }
    ```
    deploy.sh refuses the conf if a DB key is missing or `DB_CNF` doesn't exist.
-4. Tell the hook what the DB currently holds, or every deploy skips the import with "baseline unknown":
+4. Create the backup dir for the deploy user (`shared/` is root-owned, so the hook can't create it):
+   `sudo install -d -o deploy-my-api -g deploy-my-api -m 700 /srv/vm-autodeploy/my-api/shared/db-backups`.
+   The DB user needs privileges on its schemas only (the backup runs with `--no-tablespaces`, so no global `PROCESS`).
+5. Tell the hook what the DB currently holds, or every deploy skips the import with "baseline unknown":
    - the DB already matches a commit: `deploy.sh my-api --db-baseline <sha>` (the commit must have been fetched, so deploy once first);
    - otherwise import now: `deploy.sh my-api --import-db`, then `--resume` (see the [README](../README.md#database-staging-hook)).
 

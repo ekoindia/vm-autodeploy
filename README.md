@@ -6,7 +6,7 @@ Auto-deploy apps on shared Linux VMs whenever their GitHub branch moves. No Dock
 
 A per-project systemd timer polls the branch. When the branch tip changes, it builds the new commit into its own release directory and switches a symlink to it. It then restarts the app's systemd units one at a time, checking health after each. If a health check fails, it rolls back automatically and marks that commit as rejected. One script serves every project; each project has its own config file. The script never runs as root.
 
-**Status:** feature-complete and covered by the test suite, but **not yet for production**: first pass the staging-VM integration gate (PLAN §12) with a throwaway project, real units and a real nginx upstream.
+**Status:** feature-complete and covered by the test suite, but **not yet for production**: first pass the staging-VM integration gate ([docs/STAGING.md](docs/STAGING.md)) with a throwaway project, real units and a real nginx upstream.
 
 This README is the operator guide. Installing and adding a project in full detail: [docs/SETUP.md](docs/SETUP.md). The examples use project `my-api`, app root `/srv/vm-autodeploy/my-api`, units `my-api@1.service` and `my-api@2.service`.
 
@@ -141,6 +141,8 @@ A HOLD stops every automatic and manual deploy until a human acts. It is raised 
 | `--resume` refused: a unit is unresolved | `resume refused: state/unit.<u> is not resolved to <id>; <fix>` | same as above |
 | state files disagree (every run exits 1, no HOLD) | `corrupt state: <what>` | a human compares `APP_ROOT/state/` with [INTERNALS](docs/INTERNALS.md) §3–5. Don't edit state files casually |
 
+Reasons of automatic holds are sanitized before they are stored, so in `--status`, the HOLD file and the CRIT alert a `;` shows as `_` (e.g. `post_switch failed for <id>_ link left on it`); commas stay.
+
 ### Resolving an unresolved unit
 
 `state/unit.<u>` lists every release a unit might be running; it collapses to one id after a successful restart and health check. More than 8 candidates holds the project. To resolve it:
@@ -222,6 +224,7 @@ Order matters: no step may race a running deploy.
 - [docs/PLAN.md](docs/PLAN.md): the spec and design decisions (source of truth)
 - [docs/INTERNALS.md](docs/INTERNALS.md): how `deploy.sh` and `install.sh` work (state files, journal, recovery, process model)
 - [docs/SETUP.md](docs/SETUP.md): installing the tool, adding a project, running the tests
+- [docs/STAGING.md](docs/STAGING.md): the staging-VM integration checklist (the gate before production)
 
 ## License
 
