@@ -2896,7 +2896,7 @@ t_db_changed_imports() {
 	new=$(origin_commit db/dumps/seed.sql "INSERT INTO a VALUES ('y');")
 	b=$(deploy_ok)
 	assert_eq "$(grep '^mysqldump' "$STUB_LOG")" \
-		"mysqldump --defaults-extra-file=$cnf --single-transaction --routines --events --databases my_db other_db"
+		"mysqldump --defaults-extra-file=$cnf --single-transaction --no-tablespaces --routines --events --databases my_db other_db"
 	assert_eq "$(grep '^mysql ' "$STUB_LOG")" "mysql --defaults-extra-file=$cnf"$'\n'"mysql --defaults-extra-file=$cnf"
 	assert_eq "$(<"$STUB_STATE/mysql.in")" \
 		"CREATE TABLE a (c varchar(9)) COLLATE utf8mb4_0900_ai_ci;"$'\n'"INSERT INTO a VALUES ('y');"

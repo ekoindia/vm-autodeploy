@@ -59,7 +59,7 @@ _db_backup() {
 			_db_fail "not enough free space for a backup (needs twice the last backup, $last bytes)" || return
 	fi
 	partial=$(mktemp "$dir/.partial.XXXXXX") || _db_fail "cannot create a backup file" || return
-	if ! mysqldump --defaults-extra-file="$DB_CNF" --single-transaction --routines --events --databases "${schemas[@]}" |
+	if ! mysqldump --defaults-extra-file="$DB_CNF" --single-transaction --no-tablespaces --routines --events --databases "${schemas[@]}" |
 		gzip >"$partial"; then
 		rm -f -- "$partial"
 		_db_fail "backup failed (mysqldump or gzip)" || return
