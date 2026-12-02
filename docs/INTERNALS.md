@@ -255,9 +255,9 @@ Root-only installer, one file (~270 lines), run from a checkout (`SRC` = its own
 **`project` order:**
 1. `check_users` (read-only).
 2. `make_root_dir` the app root's parent; the app root must be a real dir (or is created root-owned 755); `chmod 755` it, so from here only its owner can rename entries in it.
-3. `test_hook check:subdirs`; each of `releases state home shared` must be absent or a real dir.
+3. `test_hook check:subdirs`; each of `releases state home shared shared/db-backups` must be absent or a real dir.
 4. `useradd` the missing users, `check_users` again.
-5. Subdirs via `app_subdir`: missing → `mkdir -m` + `chown -h`. Existing: while the app root is still root-owned (first run, or one killed before step 6), re-apply `chown -h` + `chmod`; once it is deploy-owned, only verify and print `chown -h … && chmod …` on mismatch (exit 1). Never re-chowning inside a deploy-owned dir removes the check-then-chown race.
+5. Subdirs via `app_subdir`: missing → `mkdir -m` + `chown -h`. Existing: while the app root is still root-owned (first run, or one killed before step 6), re-apply `chown -h` + `chmod`; once it is deploy-owned, only verify and print `chown -h … && chmod …` on mismatch (exit 1). Never re-chowning inside a deploy-owned dir removes the check-then-chown race. `shared/db-backups` (`deploy-<p>` 700, for the DB hook, which can't create it under the root-owned `shared/`) follows the same rules, except that once the app root is deploy-owned a **missing** one isn't created: its path runs through `shared/`, which the app root's owner could swap for a symlink between the check and `mkdir`. The run exits 1 and prints `install -d -o deploy-<p> -g deploy-<p> -m 700 <path>`. That command has the same race, so it is meant for a project with the timer disabled and no deploy running.
 6. `chown -h deploy-<p>:deploy-<p>` the app root (every run: its parent is trusted, so only root can swap it). An interrupted first run is repaired by a rerun.
 7. Deploy key (ed25519, `ssh-keygen -N ''`), only if absent: key `deploy-<p>` 600, `.pub` 644. The public key is printed every run.
 8. Conf from `examples/single-build.conf` with `APP_ROOT=` set, only if absent: written to `.<p>.conf.tmp`, 640, `chown -h root:deploy-<p>`, renamed.

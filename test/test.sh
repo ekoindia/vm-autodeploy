@@ -3299,6 +3299,7 @@ t_install_project() {
 	assert_eq "$(own_mode "$app/state")" "$du 750" "state"
 	assert_eq "$(own_mode "$app/home")" "$du 700" "home"
 	assert_eq "$(own_mode "$app/shared")" "$TEST_UID 755" "shared"
+	assert_eq "$(own_mode "$app/shared/db-backups")" "$du 700" "db-backups"
 	assert_no_file "$app/repo.git"
 	assert_eq "$(own_mode "$key")" "$du 600" "key"
 	assert_eq "$(stat -c %a "$key.pub")" 644 "key.pub"
@@ -3315,7 +3316,7 @@ t_install_project() {
 	assert_grep "$OUT" 'sudo -u deploy-p /opt/vm-autodeploy/deploy.sh p --deploy'
 	assert_grep "$OUT" 'systemctl enable --now vm-autodeploy@p\.timer'
 	assert_eq "$(calls '^chown ')" "$(calls '^chown -h ')" "every chown is chown -h"
-	assert_eq "$(calls '^chown ')" 6 "chowns: releases state home key conf app"
+	assert_eq "$(calls '^chown ')" 7 "chowns: releases state home db-backups key conf app"
 	sums=$(cksum "$key" "$key.pub" "$conf")
 	: >"$STUB_LOG"
 	run_install project p --app-root "$app"
@@ -3335,6 +3336,21 @@ t_install_project() {
 	assert_grep "$OUT" "chmod 755 $app/releases"
 	assert_eq "$(stat -c %a "$app/releases")" 777 "verify must not fix"
 	chmod 755 "$app/releases"
+	chmod 755 "$app/shared/db-backups"
+	run_install project p --app-root "$app"
+	assert_rc 1
+	assert_grep "$OUT" "chown -h deploy-p:deploy-p $app/shared/db-backups && chmod 700 $app/shared/db-backups"
+	assert_eq "$(stat -c %a "$app/shared/db-backups")" 755 "verify must not fix db-backups"
+	rmdir "$app/shared/db-backups"
+	run_install project p --app-root "$app"
+	assert_rc 1
+	assert_grep "$OUT" "install -d -o deploy-p -g deploy-p -m 700 $app/shared/db-backups"
+	assert_no_file "$app/shared/db-backups"
+	ln -s /tmp "$app/shared/db-backups"
+	run_install project p --app-root "$app"
+	assert_rc 1
+	assert_grep "$OUT" "$app/shared/db-backups is not a real dir"
+	rm "$app/shared/db-backups"
 	run_install project p --app-root "$CASE_DIR/srv/other"
 	assert_rc 1
 	assert_grep "$OUT" 'app root mismatch'
@@ -3348,9 +3364,12 @@ t_install_interrupted() {
 	assert_rc 137
 	assert_eq "$(own_mode "$app")" "$TEST_UID 755" "app root still root-owned"
 	assert_eq "$(own_mode "$app/state")" "$TEST_UID 750" "state still root-owned"
+	mkdir -p "$app/shared/db-backups" && chmod 755 "$app/shared/db-backups"
 	: >"$STUB_LOG"
 	run_install project p --app-root "$app"
 	assert_rc 0
+	assert_eq "$(own_mode "$app/shared/db-backups")" "$du 700" "db-backups repaired while root-owned"
+	assert_eq "$(own_mode "$app/shared")" "$TEST_UID 755" "shared"
 	assert_eq "$(calls "^chown -h deploy-p:deploy-p -- $app/state\$")" 1 "state re-applied"
 	assert_eq "$(own_mode "$app/state")" "$du 750"
 	assert_eq "$(own_mode "$app")" "$du 755"

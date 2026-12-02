@@ -59,6 +59,7 @@ Per project, as needed:
   | `/etc/vm-autodeploy/keys/<p>` | `deploy-<p>` 600 | GitHub read-only deploy key, one per repo |
   | `<APP_ROOT>/{repo.git,releases,state}` | `deploy-<p>`, 755 (state 750) | releases are world-readable, so `svc-<p>` can read code |
   | `<APP_ROOT>/shared/<path>` | per path, set by the operator: runtime-writable paths (logs, sqlite) `svc-<p>`; config files `root:svc-<p>` 640 | the app writes only what it must |
+  | `<APP_ROOT>/shared/` itself; `shared/db-backups` | root 755; `deploy-<p>` 700, created by `install.sh project` for the DB hook | only root creates entries in `shared/`; the deploy user writes only DB backups there |
   | `LIVE_LINK` (e.g. `/srv/apps/myapi`) | root-owned static symlink → `<APP_ROOT>/current` | units never change |
   | `<APP_ROOT>/current` | `deploy-<p>` symlink, swapped atomically | |
 

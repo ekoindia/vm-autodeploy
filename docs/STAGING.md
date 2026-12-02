@@ -207,9 +207,8 @@ The tool commit must include the `--no-tablespaces` backup fix; without it, also
   CREATE USER 'demo_api'@'127.0.0.1' IDENTIFIED BY '<password>';
   GRANT ALL ON demo_api.* TO 'demo_api'@'127.0.0.1';
   ```
-- [ ] Create `/etc/vm-autodeploy/demo-api.my.cnf` (`root:deploy-demo-api` 640, contents as in [SETUP](SETUP.md) §3, `host=127.0.0.1`, no `database=`). Then:
+- [ ] Create `/etc/vm-autodeploy/demo-api.my.cnf` (`root:deploy-demo-api` 640, contents as in [SETUP](SETUP.md) §3, `host=127.0.0.1`, no `database=`). `sudo ls -ld /srv/vm-autodeploy/demo-api/shared/db-backups` → `drwx------ … deploy-demo-api deploy-demo-api` (`install.sh project` created it). Then:
   ```bash
-  sudo install -d -o deploy-demo-api -g deploy-demo-api -m 700 /srv/vm-autodeploy/demo-api/shared/db-backups
   q() { sudo -u deploy-demo-api mysql --defaults-extra-file=/etc/vm-autodeploy/demo-api.my.cnf demo_api -e "$1"; }
   ```
 - [ ] Add to the conf (the `slow-hook` sleep is for this checklist only; the hook's cwd is the release):

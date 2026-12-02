@@ -214,7 +214,7 @@ project_cmd() {
 	[[ -d "$app" ]] || mkdir -m 755 -- "$app"
 	chmod 755 -- "$app"
 	test_hook check:subdirs
-	for name in releases state home shared; do real_dir_or_absent "$app/$name"; done
+	for name in releases state home shared shared/db-backups; do real_dir_or_absent "$app/$name"; done
 	add_user "$user" "$app/home"
 	add_user "$svc" /nonexistent
 	check_users "$user" "$svc" "$app/home"
@@ -224,6 +224,11 @@ project_cmd() {
 	app_subdir "$app/state" "$user" 750 "$repair"
 	app_subdir "$app/home" "$user" 700 "$repair"
 	app_subdir "$app/shared" root 755 "$repair"
+	# DB hook backups. Created only while the app root is root-owned: later, its owner could swap shared/ for a symlink
+	# between our check and mkdir. The printed command keeps that race, so it is for a project with no deploy running.
+	[[ "$repair" == yes || -e "$app/shared/db-backups" ]] ||
+		die 1 "$app/shared/db-backups is missing; with no deploy running (timer disabled), create it with: install -d -o $user -g $user -m 700 $app/shared/db-backups"
+	app_subdir "$app/shared/db-backups" "$user" 700 "$repair"
 	chown -h "$user:$user" -- "$app"
 	make_root_dir "$ETC_DIR/keys"
 	make_key "$ETC_DIR/keys/$p" "$user" "$p"

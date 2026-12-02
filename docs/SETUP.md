@@ -57,6 +57,7 @@ Project names: `[a-z0-9-]`, at most 25 chars. App root: an absolute path of `[A-
 | `APP_ROOT/state/` | `deploy-my-api`, 750 (deploy.sh enforces 750) |
 | `APP_ROOT/home/` | `deploy-my-api`, 700 (npm cache, `~/.ssh`) |
 | `APP_ROOT/shared/` | root, 755 |
+| `APP_ROOT/shared/db-backups/` | `deploy-my-api`, 700 (DB hook backups). Created only while the app root is still root-owned; a later run verifies it and, if it's missing, stops and prints the `install -d` command |
 | `/etc/vm-autodeploy/keys/my-api` (+ `.pub`) | `deploy-my-api`, 600: ed25519 deploy key, created once; the public key is printed |
 | `/etc/vm-autodeploy/my-api.conf` | `root:deploy-my-api`, 640: copy of `examples/single-build.conf` with `APP_ROOT` set, created once |
 
@@ -112,8 +113,7 @@ For staging databases rebuilt from SQL dumps kept in the repo (PLAN §9). Not fo
    post_switch(){ mysql_dump_import; }
    ```
    deploy.sh refuses the conf if a DB key is missing or `DB_CNF` doesn't exist.
-4. Create the backup dir for the deploy user (`shared/` is root-owned, so the hook can't create it):
-   `sudo install -d -o deploy-my-api -g deploy-my-api -m 700 /srv/vm-autodeploy/my-api/shared/db-backups`.
+4. Check the backup dir: `install.sh project` creates `APP_ROOT/shared/db-backups` (`deploy-my-api`, 700). `shared/` is root-owned, so the hook can't create it itself. A project added before install.sh did this: disable the timer, wait until no deploy is running, rerun `sudo ./install.sh project my-api --app-root …`, and run the `install -d` command it prints.
    The DB user needs privileges on its schemas only (the backup runs with `--no-tablespaces`, so no global `PROCESS`).
 5. Tell the hook what the DB currently holds, or every deploy skips the import with "baseline unknown":
    - the DB already matches a commit: `deploy.sh my-api --db-baseline <sha>` (the commit must have been fetched, so deploy once first);
