@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # vm-autodeploy: git-poll auto-deploy for Node.js apps on shared VMs. Spec: docs/PLAN.md.
-# Usage: deploy.sh <project> [--tick|--deploy|--force|--rollback [id]|--hold [reason...]|--resume|
-#                              --import-db|--db-baseline <sha>|--status]
+# Usage: deploy.sh <project> [--tick|--deploy|--redeploy|--force|--rollback [id]|--hold [reason...]|--resume|
+#                              --import-db|--db-baseline <sha>|--status|--summary];  deploy.sh --help
 # Exit: 0 ok, skipped or busy tick; 1 refusal or failure; 64 usage; 75 busy (manual modes).
 set -Eeuo pipefail
 umask 022
@@ -19,6 +19,9 @@ UNIT_RE='[A-Za-z0-9][A-Za-z0-9@._-]{0,79}'
 UNIT_STATE_RE="$ID_RE( $ID_RE){0,7}" # state/unit.<u>: up to 8 candidate releases, target first
 REASON_CHARS='A-Za-z0-9 ._:@/=(),-'
 JOURNAL_RE="op=(deploy|rollback) phase=[a-z-]+(:$UNIT_RE)? old=(-|$ID_RE) new=(-|$ID_RE) unit=(-|$UNIT_RE) hook=(no|yes) ts=[0-9]{1,12}( failed=[a-z-]+(:$UNIT_RE)? reason=[$REASON_CHARS]{0,200})?"
+LAST_RESULT_RE="[0-9]{1,12} (deployed|restarted|restart-failed|build-failed|refused|rolled-back|held|manual-rollback) (-|$ID_RE|[0-9a-f]{12})"
+# The whole --summary line. Literal on purpose: vm-autodeploy carries a byte-identical copy (a test compares them).
+SUMMARY_RE='^summary v1 enabled=(yes|no) held=(yes|no) live=(-|invalid|unreadable|[0-9a-f]{12}-[0-9]{8}T[0-9]{6}-[0-9a-f]{4}) (result=(deployed|restarted|restart-failed|build-failed|refused|rolled-back|held|manual-rollback) result_at=[0-9]{1,12} result_ref=(-|[0-9a-f]{12}|[0-9a-f]{12}-[0-9]{8}T[0-9]{6}-[0-9a-f]{4})|result=(-|invalid|unreadable) result_at=- result_ref=-) last_poll=(-|invalid|unreadable|[0-9]{1,12})$'
 JOURNAL_OP=deploy
 JOURNAL_HOOK=no
 declare -A FAULT_COUNTS=()
@@ -39,7 +42,34 @@ die() {
 
 # Print usage and exit 64.
 usage() {
-	die 64 "usage: deploy.sh <project> [--tick|--deploy|--force|--rollback [id]|--hold [reason...]|--resume|--import-db|--db-baseline <sha>|--status]"
+	die 64 "usage: deploy.sh <project> [--tick|--deploy|--redeploy|--force|--rollback [id]|--hold [reason...]|--resume|--import-db|--db-baseline <sha>|--status|--summary]"
+}
+
+# Print the help text to stdout.
+show_help() {
+	cat <<'EOF'
+usage: deploy.sh <project> [mode]
+       deploy.sh -h | --help
+
+Git-poll auto-deploy for one project. Runs as the project's deploy user (deploy-<project>), never as root.
+Operators: use `sudo vm-autodeploy` (list projects, logs, all projects at once), or
+`sudo -u deploy-<project> /opt/vm-autodeploy/deploy.sh <project> <mode>`.
+
+Modes:
+  --tick               timer run (the default): poll once POLL_INTERVAL has passed, deploy if the branch moved
+  --deploy             fetch now; deploy if the branch moved
+  --redeploy           fetch now; deploy if the branch moved, else restart the live release (no rebuild)
+  --force              fetch and rebuild the branch tip as a new release, even if unchanged or rejected
+  --rollback [id]      make release <id> (default: previous) live; leaves the project held
+  --hold [reason]      pause deploys
+  --resume             un-pause deploys once one release is consistently live
+  --import-db          run the DB dump hook for the release current points at (stays held)
+  --db-baseline <sha>  record which commit the DB matches, without importing
+  --status             print the project's state (read-only, no lock)
+  --summary            print one machine-readable state line (read-only, no lock)
+
+Exit: 0 ok, skipped or busy tick; 1 refusal or failure; 64 usage; 75 busy (another run holds the lock).
+EOF
 }
 
 # Fault-injection point; a no-op in the installed tool. Tests target "<id>" (every occurrence) or "<id>#<n>".
@@ -52,12 +82,23 @@ fault() {
 
 # Parse argv into PROJECT, MODE and MODE_ARGS; usage error on anything malformed.
 parse_args() {
-	(($# >= 1)) || usage
+	if (($# == 0)); then
+		show_help
+		exit 64
+	fi
+	case "$1" in
+	-h | --help)
+		show_help
+		exit 0
+		;;
+	esac
 	PROJECT=$1
 	MODE=${2:---tick}
 	MODE_ARGS=("${@:3}")
 	case "$MODE" in
-	--tick | --deploy | --force | --resume | --import-db | --status) ((${#MODE_ARGS[@]} == 0)) || usage ;;
+	--tick | --deploy | --redeploy | --force | --resume | --import-db | --status | --summary)
+		((${#MODE_ARGS[@]} == 0)) || usage
+		;;
 	--rollback) ((${#MODE_ARGS[@]} <= 1)) || usage ;;
 	--db-baseline) { ((${#MODE_ARGS[@]} == 1)) && [[ "${MODE_ARGS[0]}" =~ ^[0-9a-f]{7,40}$ ]]; } || usage ;;
 	--hold) ;;
@@ -251,10 +292,15 @@ hold_deploy() {
 	write_state journal "op=$JOURNAL_OP phase=held old=${OLD_ID:--} new=${NEW_ID:--} unit=- hook=$JOURNAL_HOOK ts=$(date +%s) failed=$failed reason=$reason" ||
 		die 1 "cannot write the held journal record"
 	write_state HOLD "$reason" || die 1 "cannot write HOLD"
+	record_result held "${NEW_ID:-}"
 	alert CRIT "held: $reason"
 	stamp_hold
 	exit 1
 }
+
+# Record this deployment attempt's outcome as state/last_result ("<epoch> <result> <ref>") for --status and --summary.
+# Written after the terminal journal record and never read by recovery, so a failed write only warns.
+record_result() { write_state last_result "$(date +%s) $1 ${2:--}" || log "WARN could not record last_result"; }
 
 # Record that a HOLD alert just went out (state/alerted_hold_at), so the hourly re-alert counts from now.
 stamp_hold() { write_state alerted_hold_at "$(date +%s)" || log "WARN could not record alerted_hold_at"; }
@@ -427,23 +473,30 @@ decide() {
 	0) rejected=$STATE_VALUE ;;
 	2) log "WARN ignoring invalid state/rejected" ;;
 	esac
-	[[ "$NEW" != "$rejected" ]] || die 0 "decide: skip (${NEW:0:12} was rejected)"
+	[[ "$NEW" != "$rejected" ]] || skip "${NEW:0:12} was rejected"
 	if [[ -z "$CUR" ]]; then
 		log "decide: deploy ${NEW:0:12} (first deploy)"
 		return 0
 	fi
-	[[ "$NEW" != "$CUR" ]] || die 0 "decide: skip (up to date at ${CUR:0:12})"
+	[[ "$NEW" != "$CUR" ]] || skip "up to date at ${CUR:0:12}"
 	if [[ -n "${WATCH_PATHS:-}" ]]; then
 		read -ra paths <<<"$WATCH_PATHS"
 		rc=0
 		git -C "$REPO_DIR" diff --quiet "$CUR" "$NEW" -- "${paths[@]}" 2>/dev/null || rc=$?
 		case "$rc" in
-		0) die 0 "decide: skip (no changes under WATCH_PATHS since ${CUR:0:12})" ;;
+		0) skip "no changes under WATCH_PATHS since ${CUR:0:12}" ;;
 		1) ;;
 		*) log "WARN watch diff failed (rc $rc), treating as changed" ;;
 		esac
 	fi
 	log "decide: deploy ${NEW:0:12} (new commit)"
+}
+
+# Nothing to deploy (<reason>): --redeploy restarts the live release instead; every other mode exits 0.
+skip() {
+	[[ "$MODE" == --redeploy ]] || die 0 "decide: skip ($1)"
+	log "decide: restart ($1)"
+	restart_live
 }
 
 # ---------- reconcile ----------
@@ -531,6 +584,7 @@ recover_building() {
 	fi
 	JOURNAL_OP=deploy JOURNAL_HOOK=no OLD_ID=$old NEW_ID=$new
 	journal "done"
+	record_result build-failed "$new"
 }
 
 # ---------- build ----------
@@ -663,6 +717,7 @@ build_failed() {
 		die 1 "build of ${NEW:0:12} failed ($1); cleanup failed, the next run retries it"
 	fi
 	journal "done" || die 1 "build of ${NEW:0:12} failed ($1); cannot write the journal"
+	record_result build-failed "${NEW:0:12}"
 	alert_throttled build WARN "build of ${NEW:0:12} failed: $1"
 	exit 1
 }
@@ -672,6 +727,7 @@ refuse_commit() {
 	rm -rf -- "$RELEASES_DIR/.staging-$NEW_ID" || die 1 "cannot remove the staging dir"
 	write_state rejected "$NEW" || die 1 "cannot record the rejected sha"
 	journal "done" || die 1 "cannot write the journal"
+	record_result refused "${NEW:0:12}"
 	alert CRIT "refusing ${NEW:0:12}: $REFUSAL (git archive can't carry submodules or LFS); marked rejected"
 	exit 1
 }
@@ -838,6 +894,7 @@ rollback_deploy() {
 	restore_release "$OLD_ID"
 	write_state rejected "$NEW_SHA" || die 1 "cannot write state/rejected"
 	journal "done"
+	record_result rolled-back "$NEW_ID"
 	alert WARN "rolled back ${NEW_SHA:0:12} ($NEW_ID) to $OLD_ID: $why"
 	exit 1
 }
@@ -899,6 +956,7 @@ commit_release() {
 	clear_state rejected || die 1 "cannot clear state/rejected"
 	prune
 	journal "done"
+	record_result deployed "$NEW_ID"
 	alert INFO "deployed $NEW_ID (${NEW_SHA:0:12})"
 }
 
@@ -954,22 +1012,10 @@ hold_mode() {
 # --resume: refuse unless one release is consistently live (current, deployed and every configured unit pin agree),
 # warn about stale unit files and a newer DB, then journal done, alert stamp and HOLD cleared, in that order.
 resume_mode() {
-	local unit file target='' rc fix="make one release live with --rollback <id>, then --resume"
+	local unit file
 	[[ -e "$STATE_DIR/HOLD" || -L "$STATE_DIR/HOLD" ]] || die 0 "not held"
 	load_current
-	if [[ -L "$APP_ROOT/current" ]]; then
-		target=$(readlink -- "$APP_ROOT/current")
-	elif [[ -e "$APP_ROOT/current" ]]; then
-		target="$APP_ROOT/current (not a symlink)"
-	fi
-	[[ "$target" == "${DEPLOYED_ID:+$RELEASES_DIR/$DEPLOYED_ID}" ]] ||
-		die 1 "resume refused: current is ${target:-absent} but deployed is ${DEPLOYED_ID:-absent}; $fix"
-	for unit in "${UNITS[@]}"; do
-		rc=0
-		read_state "unit.$unit" "$UNIT_STATE_RE" || rc=$?
-		if ((rc == 1)) || [[ "$rc" == 0 && -n "$DEPLOYED_ID" && "$STATE_VALUE" == "$DEPLOYED_ID" ]]; then continue; fi
-		die 1 "resume refused: state/unit.$unit is not resolved to ${DEPLOYED_ID:-a deployed release}; $fix"
-	done
+	require_live resume
 	for file in "$STATE_DIR"/unit.*; do
 		unit=${file##*/unit.}
 		if [[ -e "$file" && "$file" != *.tmp ]] && ! is_configured "$unit"; then
@@ -981,6 +1027,48 @@ resume_mode() {
 	clear_state alerted_hold_at || die 1 "cannot clear state/alerted_hold_at"
 	clear_state HOLD || die 1 "cannot remove HOLD"
 	log "resumed: deploys continue on the next run"
+}
+
+# Exit 1 ("<what> refused: ...") unless one release is consistently live: current points at releases/<deployed> (both
+# absent when nothing was ever deployed) and every configured state/unit.<u> is absent or exactly <deployed>.
+# Needs load_current first.
+require_live() {
+	local what=$1 unit rc target='' fix="make one release live with --rollback <id>, then --resume"
+	if [[ -L "$APP_ROOT/current" ]]; then
+		target=$(readlink -- "$APP_ROOT/current")
+	elif [[ -e "$APP_ROOT/current" ]]; then
+		target="$APP_ROOT/current (not a symlink)"
+	fi
+	[[ "$target" == "${DEPLOYED_ID:+$RELEASES_DIR/$DEPLOYED_ID}" ]] ||
+		die 1 "$what refused: current is ${target:-absent} but deployed is ${DEPLOYED_ID:-absent}; $fix"
+	for unit in "${UNITS[@]}"; do
+		rc=0
+		read_state "unit.$unit" "$UNIT_STATE_RE" || rc=$?
+		if ((rc == 1)) || [[ "$rc" == 0 && -n "$DEPLOYED_ID" && "$STATE_VALUE" == "$DEPLOYED_ID" ]]; then continue; fi
+		die 1 "$what refused: state/unit.$unit is not resolved to ${DEPLOYED_ID:-a deployed release}; $fix"
+	done
+}
+
+# --redeploy with nothing new to deploy: restart every unit onto the deployed release (no build, no switch, no
+# journal: current never moves and every pin already names only it). The first failure stops there (later units are
+# untouched), records restart-failed and alerts CRIT; no HOLD and no rollback, since there is nothing to go back to.
+restart_live() {
+	local i rc
+	[[ -n "$DEPLOYED_ID" ]] || die 1 "redeploy: nothing deployed yet; use --deploy or --force"
+	require_live redeploy
+	for i in "${!UNITS[@]}"; do
+		rc=0
+		restart_unit "$i" "$DEPLOYED_ID" || rc=$?
+		((rc != 2)) || FAIL_REASON="unit ${UNITS[$i]} has too many unresolved releases"
+		if ((rc != 0)); then
+			record_result restart-failed "$DEPLOYED_ID"
+			alert CRIT "restart of $DEPLOYED_ID failed: $FAIL_REASON"
+			exit 1
+		fi
+	done
+	record_result restarted "$DEPLOYED_ID"
+	alert INFO "restarted $DEPLOYED_ID (nothing new to deploy)"
+	exit 0
 }
 
 # Make release <target> live under HOLD (--rollback and its recovery): HOLD first, journal op=rollback, restore every
@@ -1000,6 +1088,7 @@ manual_rollback() {
 		write_state rejected "$RELEASE_SHA" || die 1 "cannot write state/rejected"
 	fi
 	journal "done" || die 1 "cannot write the journal"
+	record_result manual-rollback "$target"
 	warn_db_newer "$sha" "release $target"
 	alert WARN "manual rollback to $target done; held until --resume"
 }
@@ -1070,14 +1159,41 @@ status_value() {
 	esac
 }
 
+# Print "(<n>s ago)" for epoch <t>, or "(in the future)".
+age() {
+	local now
+	now=$(date +%s)
+	if ((10#$1 <= now)); then echo "($((now - 10#$1))s ago)"; else echo "(in the future)"; fi
+}
+
+# --summary: one line in the SUMMARY_RE grammar, for vm-autodeploy list (which runs as root). Read-only like --status.
+# Every value is validated state or a fixed word, never free text, and the line is checked before it is printed.
+show_summary() {
+	local held=no live=- word=- at=- ref=- last_poll=- value line
+	if [[ -d "$STATE_DIR" ]]; then
+		if [[ -e "$STATE_DIR/HOLD" || -L "$STATE_DIR/HOLD" ]]; then held=yes; fi
+		live=$(status_value deployed "$ID_RE")
+		last_poll=$(status_value last_poll '[0-9]{1,12}')
+		value=$(status_value last_result "$LAST_RESULT_RE")
+		case "$value" in
+		- | invalid | unreadable) word=$value ;;
+		*) read -r at word ref <<<"$value" ;;
+		esac
+	fi
+	line="summary v1 enabled=$ENABLED held=$held live=$live result=$word result_at=$at result_ref=$ref last_poll=$last_poll"
+	[[ "$line" =~ $SUMMARY_RE ]] || die 1 "internal error: summary does not match its grammar"
+	printf '%s\n' "$line"
+}
+
 # --status: print state read-only; no lock, nothing created or cleaned, fields may be mid-deploy inconsistent.
 show_status() {
-	local name value file unit note n now current=-
+	local name value file unit note n current=-
 	if [[ ! -d "$STATE_DIR" ]]; then
 		echo "$PROJECT: not initialized"
 		return 0
 	fi
 	echo "$PROJECT (read without the lock; fields can be mid-deploy inconsistent)"
+	echo "enabled: $ENABLED"
 	if [[ -e "$STATE_DIR/HOLD" || -L "$STATE_DIR/HOLD" ]]; then echo "held: $(hold_reason)"; else echo "held: no"; fi
 	echo "journal: $(status_value journal "$JOURNAL_RE" 1024)"
 	if [[ -L "$APP_ROOT/current" ]]; then current=$(basename -- "$(readlink -- "$APP_ROOT/current")"); fi
@@ -1088,9 +1204,11 @@ show_status() {
 	for name in last_good previous; do echo "$name: $(status_value "$name" "$ID_RE")"; done
 	for name in rejected db_imported; do echo "$name: $(status_value "$name" "$SHA_RE")"; done
 	value=$(status_value last_poll '[0-9]{1,12}')
-	now=$(date +%s)
-	if [[ "$value" =~ ^[0-9]+$ ]]; then value+=" ($((now - 10#$value))s ago)"; fi
+	if [[ "$value" =~ ^[0-9]+$ ]]; then value+=" $(age "$value")"; fi
 	echo "last_poll: $value"
+	value=$(status_value last_result "$LAST_RESULT_RE")
+	if [[ "$value" =~ ^([0-9]+)\  ]]; then value+=" $(age "${BASH_REMATCH[1]}")"; fi
+	echo "last_result: $value"
 	for file in "$STATE_DIR"/unit.*; do
 		if [[ (! -e "$file" && ! -L "$file") || "$file" == *.tmp ]]; then continue; fi
 		unit=${file##*/unit.}
@@ -1118,17 +1236,23 @@ main() {
 	load_conf
 	validate_conf
 	STATE_DIR="$APP_ROOT/state" RELEASES_DIR="$APP_ROOT/releases" REPO_DIR="$APP_ROOT/repo.git"
-	if [[ "$MODE" == --status ]]; then
+	case "$MODE" in
+	--status)
 		show_status
 		exit 0
-	fi
+		;;
+	--summary)
+		show_summary
+		exit 0
+		;;
+	esac
 	mkdir -p "$RELEASES_DIR" "$STATE_DIR"
 	chmod 750 "$STATE_DIR"
 	take_lock
 	[[ -d "$REPO_DIR" ]] || git init -q --bare "$REPO_DIR"
 	reconcile
 	case "$MODE" in
-	--tick | --deploy | --force)
+	--tick | --deploy | --redeploy | --force)
 		check_hold
 		[[ "$MODE" != --tick ]] || tick_gate
 		fetch

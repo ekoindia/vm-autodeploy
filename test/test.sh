@@ -3571,7 +3571,7 @@ t_readme_consistency() {
 	usage=$(sed -n 's/.*"usage: deploy\.sh <project> \[\(.*\)\]"$/\1/p' "$ROOT_DIR/deploy.sh")
 	[[ -n "$usage" ]] || fail "deploy.sh usage line not found"
 	mapfile -t modes < <(grep -oE -- '--[a-z-]+' <<<"$usage")
-	assert_eq "${#modes[@]}" 9 "usage modes"
+	assert_eq "${#modes[@]}" 11 "usage modes"
 	while read -r mode; do
 		printf '%s\n' "${modes[@]}" | grep -qx -- "$mode" || fail "README uses unknown mode $mode"
 	done < <(grep -oE 'deploy\.sh [a-z<>-]+ --[a-z-]+' "$readme" | grep -oE -- '--[a-z-]+$')
@@ -3587,6 +3587,330 @@ t_readme_consistency() {
 		((n >= min)) || fail "$section: $n messages, expected at least $min"
 	done
 	assert_eq "$(template_re 'deployed <id> (<sha12>)')" 'deployed .* \(.*\)' "template_re"
+}
+
+# ---------- phase k: help, --redeploy, last_result, --summary ----------
+
+# Print field <n> of state/last_result (1 epoch, 2 result, 3 ref).
+result_field() { cut -d' ' -f"$1" <<<"$(state last_result)"; }
+
+# Assert state/last_result is "<epoch> <result> <ref>" with a recent epoch.
+assert_result() {
+	local epoch
+	epoch=$(result_field 1)
+	if ! [[ "$epoch" =~ ^[0-9]+$ ]] || (($(date +%s) - epoch >= 600)); then fail "last_result epoch [$epoch] not recent"; fi
+	assert_eq "$(result_field 2) $(result_field 3)" "$1 $2" "last_result"
+}
+
+# Print deploy.sh's SUMMARY_RE (a literal single-quoted line).
+summary_re() { sed -n "s/^SUMMARY_RE='\(.*\)'\$/\1/p" "$ROOT_DIR/deploy.sh"; }
+
+# Run --summary and assert the output is exactly one line matching SUMMARY_RE and equal to <expected> (an ERE).
+assert_summary() {
+	local re
+	re=$(summary_re)
+	[[ -n "$re" ]] || fail "SUMMARY_RE not found in deploy.sh"
+	run_deploy test --summary
+	assert_rc 0
+	assert_eq "$(wc -l <"$OUT")" 1 "summary lines"
+	[[ "$(tail -c 1 "$OUT")" == "" ]] || fail "summary lacks a final newline"
+	grep -qE -- "$re" "$OUT" || fail "summary does not match SUMMARY_RE: $(<"$OUT")"
+	grep -qE -- "^$1\$" "$OUT" || fail "summary [$(<"$OUT")] is not /$1/"
+}
+
+t_help_no_args() {
+	make_deploy
+	run_deploy
+	assert_rc 64
+	"$BASH" "$CASE_DIR/deploy.sh" >"$CASE_DIR/help.out" 2>/dev/null || true
+	assert_grep "$CASE_DIR/help.out" '^usage: deploy\.sh <project>'
+	assert_grep "$CASE_DIR/help.out" '^ +--redeploy '
+	assert_grep "$CASE_DIR/help.out" '^ +--summary '
+	assert_grep "$CASE_DIR/help.out" 'vm-autodeploy'
+}
+
+t_help_flag() {
+	make_deploy
+	local flag
+	for flag in -h --help; do
+		run_deploy "$flag"
+		assert_rc 0
+		assert_grep "$OUT" '^ +--redeploy '
+	done
+	assert_not_sourced
+}
+
+t_redeploy_unchanged_restarts() {
+	write_conf
+	make_deploy
+	local a
+	a=$(deploy_ok)
+	: >"$STUB_LOG"
+	run_deploy test --redeploy
+	assert_rc 0
+	assert_grep "$OUT" '^decide: restart \(up to date at [0-9a-f]{12}\)$'
+	assert_no_grep "$OUT" '^built '
+	assert_eq "$(release_dirs)" "$a"
+	assert_eq "$(restarts)" "app@1.service app@2.service"
+	assert_eq "$(running app@1.service) $(running app@2.service)" "$a $a"
+	assert_eq "$(state unit.app@1.service) $(state unit.app@2.service)" "$a $a"
+	assert_eq "$(state deployed)" "$a"
+	assert_no_file "$APP_ROOT/state/HOLD"
+	assert_result restarted "$a"
+	assert_grep "$STUB_STATE/journal.log" "\[INFO\] .* test: restarted $a"
+}
+
+t_redeploy_new_commit_deploys() {
+	write_conf
+	make_deploy
+	local a b tip
+	a=$(deploy_ok)
+	tip=$(origin_commit app.js v2)
+	run_deploy test --redeploy
+	assert_rc 0
+	assert_grep "$OUT" "^decide: deploy ${tip:0:12} \(new commit\)$"
+	b=$(state deployed)
+	[[ "$b" != "$a" && "$b" == "${tip:0:12}"-* ]] || fail "new commit not deployed: $b"
+	assert_result deployed "$b"
+}
+
+t_redeploy_rejected_tip_restarts() {
+	write_conf
+	make_deploy
+	local a bad
+	a=$(deploy_ok)
+	bad=$(origin_commit health.app@2.service 500)
+	run_deploy test --deploy
+	assert_rc 1
+	assert_eq "$(state rejected)" "$bad"
+	: >"$STUB_LOG"
+	run_deploy test --redeploy
+	assert_rc 0
+	assert_grep "$OUT" "^decide: restart \(${bad:0:12} was rejected\)$"
+	assert_eq "$(restarts)" "app@1.service app@2.service"
+	assert_eq "$(state deployed)" "$a"
+	assert_eq "$(release_dirs | wc -l)" 2
+	assert_result restarted "$a"
+}
+
+t_redeploy_watch_paths_restarts() {
+	write_conf WATCH_PATHS=src
+	make_deploy
+	local a
+	origin_commit src/a.js 1 >/dev/null
+	a=$(deploy_ok)
+	origin_commit docs/x.md 1 >/dev/null
+	: >"$STUB_LOG"
+	run_deploy test --redeploy
+	assert_rc 0
+	assert_grep "$OUT" '^decide: restart \(no changes under WATCH_PATHS since [0-9a-f]{12}\)$'
+	assert_eq "$(restarts)" "app@1.service app@2.service"
+	assert_eq "$(state deployed)" "$a"
+}
+
+t_redeploy_restart_fail() {
+	write_conf
+	make_deploy
+	local a b
+	a=$(deploy_ok)
+	: >"$STUB_LOG"
+	echo 1 >"$STUB_STATE/systemctl.seq"
+	run_deploy test --redeploy
+	assert_rc 1
+	assert_grep "$OUT" 'restart of app@1\.service failed'
+	assert_eq "$(restarts)" app@1.service
+	assert_no_file "$APP_ROOT/state/HOLD"
+	assert_eq "$(state deployed)" "$a"
+	assert_eq "$(state unit.app@1.service)" "$a"
+	assert_grep "$APP_ROOT/state/journal" ' phase=done '
+	assert_result restart-failed "$a"
+	assert_grep "$STUB_STATE/journal.log" "\[CRIT\] .* test: restart of $a failed"
+	origin_commit app.js v2 >/dev/null
+	b=$(deploy_ok)
+	[[ "$b" != "$a" ]] || fail "new commit not deployed after a failed restart"
+	assert_result deployed "$b"
+}
+
+t_redeploy_health_fail() {
+	write_conf
+	make_deploy
+	local a
+	a=$(deploy_ok)
+	: >"$STUB_LOG"
+	echo 500 >"$STUB_STATE/curl_force"
+	run_deploy test --redeploy
+	assert_rc 1
+	assert_grep "$OUT" 'health check of app@1\.service failed'
+	assert_eq "$(restarts)" app@1.service
+	assert_no_file "$APP_ROOT/state/HOLD"
+	assert_eq "$(state deployed)" "$a"
+	assert_result restart-failed "$a"
+}
+
+t_redeploy_killed_mid_restart() {
+	write_conf
+	make_deploy
+	local a
+	a=$(deploy_ok)
+	run env DIE_AT=restarted:app@1.service "$BASH" "$CASE_DIR/deploy.sh" test --redeploy
+	assert_rc 137
+	assert_eq "$(state unit.app@1.service) $(state unit.app@2.service)" "$a $a"
+	assert_grep "$APP_ROOT/state/journal" ' phase=done '
+	: >"$STUB_LOG"
+	run_deploy test --redeploy
+	assert_rc 0
+	assert_no_grep "$OUT" 'recovering'
+	assert_eq "$(restarts)" "app@1.service app@2.service"
+	run_deploy test --resume
+	assert_grep "$OUT" 'not held'
+}
+
+t_redeploy_unresolved_pin_refused() {
+	write_conf
+	make_deploy
+	local a
+	a=$(deploy_ok)
+	echo "$a 0123456789ab-20260101T000000-abcd" >"$APP_ROOT/state/unit.app@2.service"
+	: >"$STUB_LOG"
+	run_deploy test --redeploy
+	assert_rc 1
+	assert_grep "$OUT" '^redeploy refused: state/unit\.app@2\.service is not resolved'
+	assert_eq "$(restarts || true)" ""
+	echo "$a" >"$APP_ROOT/state/unit.app@2.service"
+	mkdir -p "$APP_ROOT/releases/0123456789ab-20260101T000000-abcd"
+	ln -sfn "$APP_ROOT/releases/0123456789ab-20260101T000000-abcd" "$APP_ROOT/current"
+	run_deploy test --redeploy
+	assert_rc 1
+	assert_grep "$OUT" '^redeploy refused: current is .* but deployed is '
+	assert_eq "$(restarts || true)" ""
+	reset_app
+	mkdir -p "$APP_ROOT/state"
+	origin_tip >"$APP_ROOT/state/rejected"
+	run_deploy test --redeploy
+	assert_rc 1
+	assert_grep "$OUT" 'nothing deployed yet'
+	assert_eq "$(restarts || true)" ""
+}
+
+t_redeploy_held() {
+	write_conf
+	make_deploy
+	deploy_ok >/dev/null
+	run_deploy test --hold maintenance
+	: >"$STUB_LOG"
+	run_deploy test --redeploy
+	assert_rc 0
+	assert_grep "$OUT" 'held:'
+	assert_eq "$(restarts || true)" ""
+}
+
+t_redeploy_busy() {
+	write_conf
+	make_deploy
+	hold_lock
+	run_deploy test --redeploy
+	assert_rc 75
+	release_lock
+}
+
+t_last_result_outcomes() {
+	write_conf
+	make_deploy
+	local a tip
+	a=$(deploy_ok)
+	assert_result deployed "$a"
+	write_conf 'build() { exit 3; }'
+	tip=$(origin_commit app.js v2)
+	run_deploy test --deploy
+	assert_rc 1
+	assert_result build-failed "${tip:0:12}"
+	write_conf
+	tip=$(origin_commit .gitmodules x)
+	run_deploy test --deploy
+	assert_rc 1
+	assert_result refused "${tip:0:12}"
+	git -C "$ORIGIN" rm -q .gitmodules
+	printf '500\n' >"$ORIGIN/health.app@2.service"
+	tip=$(origin_commit_all bad)
+	run_deploy test --deploy
+	assert_rc 1
+	assert_eq "$(result_field 2)" rolled-back
+	[[ "$(result_field 3)" == "${tip:0:12}"-* ]] || fail "rolled-back ref $(result_field 3) is not the new release"
+	run_deploy test --rollback "$a"
+	assert_rc 0
+	assert_result manual-rollback "$a"
+	reset_app
+	echo 500 >"$STUB_STATE/curl_force"
+	run_deploy test --deploy
+	assert_rc 1
+	assert_eq "$(result_field 2)" held
+	assert_eq "$(result_field 3)" "$(the_release)"
+}
+
+t_last_result_interrupted_build() {
+	write_conf
+	make_deploy
+	local interrupted
+	run env DIE_AT=build:extracted "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+	assert_rc 137
+	interrupted=$(journal_new)
+	run_deploy test --hold check
+	assert_grep "$OUT" "recovering interrupted build $interrupted"
+	assert_result build-failed "$interrupted"
+	run_deploy test --resume
+	assert_rc 0
+	assert_result deployed "$(deploy_ok)"
+}
+
+t_last_result_write_fail_nonfatal() {
+	write_conf
+	make_deploy
+	run env FAIL_AT=write:last_result "$BASH" "$CASE_DIR/deploy.sh" test --deploy
+	assert_rc 0
+	assert_grep "$OUT" 'WARN could not record last_result'
+	assert_file "$APP_ROOT/state/deployed"
+	assert_grep "$APP_ROOT/state/journal" ' phase=done '
+}
+
+t_status_last_result() {
+	write_conf
+	make_deploy
+	local a
+	a=$(deploy_ok)
+	run_deploy test --status
+	assert_rc 0
+	assert_grep "$OUT" '^enabled: yes$'
+	assert_grep "$OUT" "^last_result: [0-9]+ deployed $a \([0-9]+s ago\)$"
+	echo garbage >"$APP_ROOT/state/last_result"
+	run_deploy test --status
+	assert_grep "$OUT" '^last_result: invalid$'
+	echo "99999999999 deployed $a" >"$APP_ROOT/state/last_result"
+	run_deploy test --status
+	assert_grep "$OUT" "^last_result: 99999999999 deployed $a \(in the future\)$"
+	write_conf ENABLED=no
+	run_deploy test --status
+	assert_grep "$OUT" '^enabled: no$'
+}
+
+t_summary_grammar() {
+	local a f id='[0-9a-f]{12}-[0-9]{8}T[0-9]{6}-[0-9a-f]{4}'
+	write_conf ENABLED=no
+	make_deploy
+	assert_summary 'summary v1 enabled=no held=no live=- result=- result_at=- result_ref=- last_poll=-'
+	assert_no_file "$APP_ROOT/state"
+	write_conf
+	a=$(deploy_ok)
+	assert_summary "summary v1 enabled=yes held=no live=$a result=deployed result_at=[0-9]+ result_ref=$a last_poll=[0-9]+"
+	run_deploy test --hold x
+	assert_summary "summary v1 enabled=yes held=yes live=$id result=deployed result_at=[0-9]+ result_ref=$id last_poll=[0-9]+"
+	for f in deployed last_result last_poll; do echo garbage >"$APP_ROOT/state/$f"; done
+	assert_summary 'summary v1 enabled=yes held=yes live=invalid result=invalid result_at=- result_ref=- last_poll=invalid'
+	rm "$APP_ROOT/state/last_result"
+	chmod 000 "$APP_ROOT/state/deployed" "$APP_ROOT/state/last_poll"
+	assert_summary 'summary v1 enabled=yes held=yes live=unreadable result=- result_at=- result_ref=- last_poll=unreadable'
+	chmod 644 "$APP_ROOT/state/deployed" "$APP_ROOT/state/last_poll"
+	echo "1 restart-failed ${a:0:12}" >"$APP_ROOT/state/last_result"
+	assert_summary "summary v1 enabled=yes held=yes live=invalid result=restart-failed result_at=1 result_ref=${a:0:12} last_poll=invalid"
 }
 
 # ---------- runner ----------

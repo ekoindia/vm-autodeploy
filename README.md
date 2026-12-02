@@ -23,9 +23,12 @@ Editing confs, `install.sh` and `systemctl` need root.
 | Task | Command |
 |---|---|
 | What is live, is it held? | `deploy.sh my-api --status` |
+| Same, one machine-readable line | `deploy.sh my-api --summary` |
+| All modes, briefly | `deploy.sh --help` |
 | Logs of the runs | `journalctl -u vm-autodeploy@my-api` |
 | Alerts only | `journalctl -t vm-autodeploy` |
 | Deploy now (if the branch moved) | `deploy.sh my-api --deploy` |
+| Deploy if the branch moved, else restart the live release | `deploy.sh my-api --redeploy` |
 | Rebuild and redeploy the same commit | `deploy.sh my-api --force` |
 | Pause deploys / un-pause | `deploy.sh my-api --hold "reason"` / `deploy.sh my-api --resume` |
 | Roll back | `deploy.sh my-api --rollback` (to the previous release) or `deploy.sh my-api --rollback <id>` |
@@ -45,6 +48,7 @@ Release ids look like `89abcdef0123-20261202T091000-c3d4`: the commit's first 12
 
 ```
 my-api (read without the lock; fields can be mid-deploy inconsistent)
+enabled: yes
 held: no
 journal: op=deploy phase=done old=0123456789ab-20261201T101500-a1b2 new=89abcdef0123-20261202T091000-c3d4 unit=- hook=no ts=1764666610
 current: 89abcdef0123-20261202T091000-c3d4
@@ -54,6 +58,7 @@ previous: 0123456789ab-20261201T101500-a1b2
 rejected: -
 db_imported: -
 last_poll: 1764666700 (42s ago)
+last_result: 1764666610 deployed 89abcdef0123-20261202T091000-c3d4 (132s ago)
 unit my-api@1.service: 89abcdef0123-20261202T091000-c3d4
 unit my-api@2.service: 89abcdef0123-20261202T091000-c3d4
 ```
@@ -62,6 +67,7 @@ Healthy means: `held: no`, the journal at `phase=done`, `current` equal to `depl
 
 | Field | Meaning |
 |---|---|
+| `enabled` | the conf's `ENABLED` (`no`: the timer does nothing; manual modes still work) |
 | `held` | `no`, or the HOLD reason. While held, nothing deploys ([When a project is held](#when-a-project-is-held)) |
 | `journal` | the last deploy or rollback record; anything but `phase=done` means a run is in progress or was interrupted |
 | `current` | the release the `current` symlink points at (what restarted units load) |
@@ -70,6 +76,7 @@ Healthy means: `held: no`, the journal at `phase=done`, `current` equal to `depl
 | `rejected` | a commit that failed and won't be retried until a new commit lands or you `--force` |
 | `db_imported` | the commit whose dumps the DB hook last imported |
 | `last_poll` | when the last fetch ended |
+| `last_result` | the last recorded deployment outcome: `<epoch> <result> <release id or sha12>`, result one of `deployed`, `restarted`, `restart-failed`, `build-failed`, `refused`, `rolled-back`, `held`, `manual-rollback`. Fetch failures and skips aren't recorded (see `last_poll`) |
 | `unit <u>` | the release(s) that unit may be running; `(unresolved: N candidates)` means a restart's outcome is unknown, `(stale: not in SERVICES)` means the unit was removed from the conf |
 
 A value of `-` means absent; `invalid` or `unreadable` means a damaged state file. `not initialized` means the project never ran.
@@ -86,18 +93,21 @@ Fetch and build WARNs are sent at most once an hour (the run still retries every
 |---|---|---|
 | INFO | `deployed <id> (<sha12>)` | nothing |
 | INFO | `held by operator: <reason>` | nothing; `--resume` when ready |
+| INFO | `restarted <id> (nothing new to deploy)` | nothing (`--redeploy` restarted the live release) |
 | INFO | `DB imported from <id> (<sha12>); held until --resume` | check the app, then `--resume` ([Database](#database-staging-hook)) |
 | WARN | `fetch failed (rc <n>)` | check network, deploy key and `REPO`; retried every poll |
 | WARN | `build of <sha12> failed: <reason>` | read the run log; live is untouched and the commit is retried every poll, so push a fix |
 | WARN | `rolled back <sha12> (<id>) to <id>: <why>` | the new release failed health; the old one is live again and the commit is rejected. Push a fix (or `--force` to retry) |
 | WARN | `manual rollback to <id> done; held until --resume` | `--resume` once a fix has landed |
 | CRIT | `held: <reason>` | see [When a project is held](#when-a-project-is-held) |
+| CRIT | `restart of <id> failed: <why>` | a `--redeploy` restart failed; the units after it weren't touched, and the project is **not** held. Fix the app or unit, then `--redeploy` again (or push a fix) |
 | CRIT | `refusing <sha12>: <what> (git archive can't carry submodules or LFS); marked rejected` | remove the submodule or LFS use from the repo, push a new commit |
 | CRIT | `import-db of <id> failed, DB state unknown; held until --resume` | [Database](#database-staging-hook) |
 
 ## Everyday tasks
 
 - **Deploy now:** `deploy.sh my-api --deploy`. Deploys only if the branch tip changed and isn't rejected; ignores `ENABLED` and `POLL_INTERVAL`, but not a HOLD.
+- **Redeploy:** `deploy.sh my-api --redeploy`. Fetches; if there's something `--deploy` would deploy, deploys it. Otherwise (up to date, tip rejected, or changes only outside `WATCH_PATHS`) restarts every unit onto the live release with health checks, without rebuilding. Needs one release consistently live (as `--resume` does). A failed restart sends CRIT `restart of <id> failed`, stops before the remaining units and does **not** hold the project.
 - **Rebuild the same commit** (e.g. after changing `NODE_BIN` or a shared config file): `deploy.sh my-api --force`. Always builds a new release id; also retries a rejected commit.
 - **Pause / un-pause:** `deploy.sh my-api --hold "db migration"` blocks `--tick`, `--deploy` and `--force`; `deploy.sh my-api --resume` lifts it. `--resume` refuses while the live state is mixed ([below](#when-a-project-is-held)).
 - **Stop polling:** set `ENABLED=no` in the conf (manual `--deploy` still works), or `systemctl disable --now vm-autodeploy@my-api.timer`.
@@ -137,8 +147,8 @@ A HOLD stops every automatic and manual deploy until a human acts. It is raised 
 | you paused it | `held by operator` | `--resume` when ready |
 | you ran `--import-db` | `import-db of <id>` | check the app, `--resume` |
 | `--import-db` failed | `import-db of <id> failed, DB state unknown` | [Database](#database-staging-hook) |
-| `--resume` refused: link and deployed differ | `resume refused: current is <id> but deployed is <id>; <fix>` | make one release live with `--rollback <id>`, then `--resume` |
-| `--resume` refused: a unit is unresolved | `resume refused: state/unit.<u> is not resolved to <id>; <fix>` | same as above |
+| `--resume` or `--redeploy` refused: link and deployed differ | `<mode> refused: current is <id> but deployed is <id>; <fix>` | make one release live with `--rollback <id>`, then `--resume` |
+| `--resume` or `--redeploy` refused: a unit is unresolved | `<mode> refused: state/unit.<u> is not resolved to <id>; <fix>` | same as above |
 | state files disagree (every run exits 1, no HOLD) | `corrupt state: <what>` | a human compares `APP_ROOT/state/` with [INTERNALS](docs/INTERNALS.md) §3–5. Don't edit state files casually |
 
 Reasons of automatic holds are sanitized before they are stored, so in `--status`, the HOLD file and the CRIT alert a `;` shows as `_` (e.g. `post_switch failed for <id>_ link left on it`); commas stay.

@@ -148,6 +148,7 @@ Files in `state/`:
   - Going past 8 ids → held *before* switching ("too many unresolved releases").
   - **Operator rule:** to remove a unit from SERVICES, stop and disable it, then delete `state/unit.<u>`. Otherwise its file keeps accumulating releases, and after 8 more deploys, deploys hold.
 - **DB:** `db_imported` (sha, or absent = unknown; only used by the DB hook).
+- **Reporting:** `last_result` = `<epoch> <result> <ref>`, the last **recorded** deployment outcome: `deployed <id>`, `restarted <id>`, `restart-failed <id>`, `build-failed <sha12|id>`, `refused <sha12>`, `rolled-back <id>`, `held <id|->`, `manual-rollback <id>`. Written after the terminal journal record (and HOLD), read only by `--status`/`--summary`, never by recovery; a failed write only WARNs. Not written for fetch failures, skips, `--hold` or `--import-db`. A crash just before it is written leaves the previous value.
 - **Write-ahead journal:** `journal` is one line:
 
   `op=deploy|rollback phase=<p> old=<id|-> new=<id|-> unit=<unit|-> hook=no|yes ts=<epoch>[ failed=<phase> reason=<text>]`
@@ -198,14 +199,18 @@ Modes:
 |---|---|
 | `--tick` | timer-driven |
 | `--deploy` | deploy now if the tip changed |
+| `--redeploy` | like `--deploy`; when there's nothing to deploy (up to date, rejected tip, no `WATCH_PATHS` change), restart every unit onto the live release with health checks, no rebuild |
 | `--force` | rebuild and deploy the tip even if it's unchanged or rejected; always a **new** id |
 | `--rollback [id]` | default target: previous release |
 | `--hold [reason]` / `--resume` | pause / un-pause deploys |
 | `--import-db` | run the DB hook once, forced, for the release `current` points at; holds first and stays held |
 | `--db-baseline <sha>` | record `db_imported` without importing, after a manual restore |
 | `--status` | print state |
+| `--summary` | print one machine-readable state line (for the operator CLI) |
 
-**Every mode except `--status` takes the same `flock -E 75 -w 5 state/.lock`.** Busy → exit 0 (tick) or exit 75 (manual). Any other lock failure is an error (exit 1), never "busy". The holder writes `state/lock_owner` (`pid=… since=<epoch>`). A busy run reports it, warns when it's older than an hour, and treats a malformed or future value as "owner unknown" (the file is parsed strictly, never evaluated). Child processes inherit the lock fd on purpose: if `deploy.sh` dies, a surviving build or hook keeps the lock until its `timeout` kills it.
+No arguments prints the help text to stdout and exits 64; `-h`/`--help` prints it and exits 0. `deploy.sh <p>` without a mode is `--tick`.
+
+**Every mode except `--status` and `--summary` takes the same `flock -E 75 -w 5 state/.lock`.** Busy → exit 0 (tick) or exit 75 (manual). Any other lock failure is an error (exit 1), never "busy". The holder writes `state/lock_owner` (`pid=… since=<epoch>`). A busy run reports it, warns when it's older than an hour, and treats a malformed or future value as "owner unknown" (the file is parsed strictly, never evaluated). Child processes inherit the lock fd on purpose: if `deploy.sh` dies, a surviving build or hook keeps the lock until its `timeout` kills it.
 
 `--status` is read-only: it takes no lock, creates and cleans nothing ("not initialized" before the first run), and never fails on bad state: each field prints its value, `-` (absent), `invalid` or `unreadable`. It shows HOLD (masked), the journal, `current`, `deployed` (+ sha), `last_good`, `previous`, `rejected`, `db_imported`, `last_poll` (+ age) and every `unit.*` file, flagged `stale: not in SERVICES` and/or `unresolved: N candidates`. Its fields can be mid-deploy inconsistent.
 
@@ -295,6 +300,18 @@ Flow for `--tick` / `--deploy` / `--force`:
 **`--hold [reason]`:** writes HOLD with the reason (default "held by operator") masked and sanitized like a `held` record's reason, sends INFO and stamps the HOLD throttle. The journal is untouched, so an automatic `held` record keeps its evidence.
 
 **`--resume`:** clears HOLD only when one release is consistently live: `current` points at `releases/<deployed>` (both absent when nothing was ever deployed), and every configured unit's `unit.<u>` is absent or exactly `<deployed>`. Otherwise it refuses (exit 1, nothing changed) and says: make one release live with `--rollback <id>`, then `--resume`. A held first deploy therefore needs `--rollback <its id>`, or, if that release is broken, a manual cleanup (stop the units, delete `current` and `state/unit.*`). Stale `unit.*` files and a DB newer than the deployed release get a WARN each. Then, in this order: journal `done`, clear `alerted_hold_at`, remove HOLD. Not held → "not held", exit 0.
+
+**`--redeploy`:** the `--deploy` flow up to **Decide**. Wherever `--deploy` would skip, it restarts instead:
+- no `deployed` release → exit 1 ("nothing deployed yet");
+- one release must be consistently live, by the same rule as `--resume` (`current` → `releases/<deployed>`, every configured `unit.<u>` absent or exactly `<deployed>`), else exit 1 with nothing restarted;
+- each unit in SERVICES order: restart + health check onto `<deployed>` (§8 step 8: pin, restart, health, collapse). No build, no switch, no journal record: `current` never moves and every pin already names only `<deployed>`, so an interrupted restart leaves nothing to reconcile;
+- the first failure stops there (later units untouched), `last_result=restart-failed`, CRIT, exit 1. **No HOLD and no rollback**: the release didn't change, so there's nothing to roll back to, and holding would block the fix's deploy. Success → `last_result=restarted`, INFO.
+
+**`--summary`:** read-only like `--status` (no lock, nothing created). Prints exactly one line, every value validated state or a fixed word, never free text, matched against this grammar (`SUMMARY_RE`, carried byte-identical by the operator CLI) before printing:
+
+`summary v1 enabled=(yes|no) held=(yes|no) live=(-|invalid|unreadable|<id>) result=<word> result_at=<epoch> result_ref=(-|<sha12>|<id>)` or `… result=(-|invalid|unreadable) result_at=- result_ref=-`, then ` last_poll=(-|invalid|unreadable|<epoch>)`.
+
+`enabled` comes from the conf; an uninitialized project prints `-` for every state field. Fields can be mid-deploy inconsistent.
 
 **`--import-db`:** needs a conf that sources the DB hook (§9), else exit 1. Imports the dumps of the release `current` points at (not `deployed`: after a deploy held at `importing`, `current` is the new release whose code expects the new dumps). `current` must be a symlink to a valid release, else exit 1 with nothing written.
 - Writes HOLD (`import-db of <id>`) **first**, so a crash mid-import stays held. No journal record: like `--rollback`'s pre-journal window, there's nothing to redo automatically.
@@ -432,6 +449,9 @@ Cases:
 13. prune keeps newest N + `deployed` + `last_good` + `unit.*` ids
 14. refuses to run as root; refuses a group-writable conf; rejects a bad project name
 15. secrets masked in the log output of a failing hook
+16. help: no arguments → help + 64, `--help` → 0
+17. `--redeploy`: unchanged, rejected tip and outside-`WATCH_PATHS` tips restart without a build; a new commit deploys; restart or health failure → CRIT, no HOLD, later units untouched, a later commit still deploys; killed mid-restart → nothing to reconcile; mixed live state or nothing deployed → refused; held → nothing; busy → 75
+18. `last_result` for every outcome (incl. an interrupted build recovered later); a failed write is non-fatal; `--status` shows it with its age; `--summary` matches its grammar for initialized, uninitialized, held, invalid and unreadable state
 
 Coverage limits of the unprivileged suite:
 - It can't create a root-owned conf, so "root-owned conf accepted" is exercised only through root-owned ancestors (`/`, `/home`) and the staging-VM run.
