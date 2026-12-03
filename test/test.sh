@@ -3302,7 +3302,8 @@ t_install_tool() {
 
 t_install_project() {
 	make_install
-	local app="$CASE_DIR/srv/p" r="$CASE_DIR/root" du=$((TEST_UID + 2)) key conf sums
+	local app="$CASE_DIR/srv/p" r="$CASE_DIR/root" du=$((TEST_UID + 2)) key conf sums dropin
+	dropin="$r/etc/systemd/system/vm-autodeploy@p.service.d/app-root.conf"
 	key="$r/etc/vm-autodeploy/keys/p"
 	conf="$r/etc/vm-autodeploy/p.conf"
 	run_install project p --app-root "$app"
@@ -3332,13 +3333,18 @@ t_install_project() {
 	assert_grep "$OUT" 'systemctl enable --now vm-autodeploy@p\.timer'
 	assert_eq "$(calls '^chown ')" "$(calls '^chown -h ')" "every chown is chown -h"
 	assert_eq "$(calls '^chown ')" 7 "chowns: releases state home db-backups key conf app"
-	sums=$(cksum "$key" "$key.pub" "$conf")
+	assert_eq "$(stat -c %a "$dropin")" 644 "drop-in mode"
+	assert_eq "$(stat -c %a "${dropin%/*}")" 755 "drop-in dir mode"
+	assert_eq "$(<"$dropin")" "$(printf '[Unit]\nRequiresMountsFor=%s' "$app")" "drop-in content"
+	assert_grep "$STUB_LOG" '^systemctl daemon-reload$'
+	sums=$(cksum "$key" "$key.pub" "$conf" "$dropin")
 	: >"$STUB_LOG"
 	run_install project p --app-root "$app"
 	assert_rc 0
 	assert_eq "$(calls '^useradd')" 0
 	assert_eq "$(grep '^chown' "$STUB_LOG")" "chown -h deploy-p:deploy-p -- $app" "rerun chowns only the app root"
-	assert_eq "$(cksum "$key" "$key.pub" "$conf")" "$sums" "rerun changed key or conf"
+	assert_eq "$(cksum "$key" "$key.pub" "$conf" "$dropin")" "$sums" "rerun changed key, conf or drop-in"
+	assert_eq "$(find "$r" -name ".*" | wc -l)" 0 "leftover temp files"
 	rmdir "$app/state"
 	: >"$STUB_LOG"
 	run_install project p --app-root "$app"

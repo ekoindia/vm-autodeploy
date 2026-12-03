@@ -88,6 +88,7 @@ Per project, as needed:
 /etc/vm-autodeploy/keys/<p>
 /etc/systemd/system/vm-autodeploy@.service    # User=deploy-%i, Type=oneshot, TimeoutStartSec=60min, ExecStart=deploy.sh %i --tick
 /etc/systemd/system/vm-autodeploy@.timer      # OnCalendar=minutely, Persistent=false
+/etc/systemd/system/vm-autodeploy@<p>.service.d/app-root.conf   # RequiresMountsFor=<APP_ROOT>, written by install.sh project
 /etc/sudoers.d/vm-autodeploy-<p>
 
 <APP_ROOT>/repo.git                             # bare repo; refs/deployed/<id> keeps retained commits reachable after force-push

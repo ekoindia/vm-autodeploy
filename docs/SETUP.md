@@ -54,6 +54,7 @@ It refuses (exit 1, nothing created) if a parent of these dirs is a symlink, isn
 | `/etc/vm-autodeploy/<p>.conf` | project conf | `root:deploy-<p>` 640, `install.sh project` (then edited by hand) |
 | `/etc/vm-autodeploy/keys/<p>` | read-only GitHub deploy key | `deploy-<p>` 600, `install.sh project` |
 | `/etc/systemd/system/vm-autodeploy@.{service,timer}` | the poll units | root, `install.sh tool` |
+| `/etc/systemd/system/vm-autodeploy@<p>.service.d/app-root.conf` | `RequiresMountsFor=<APP_ROOT>`: ticks wait for the app root's mount | root 644, `install.sh project` |
 | `/etc/sudoers.d/vm-autodeploy-<p>` | `systemctl restart` whitelist | root, by hand with `visudo -f` (§3 step 3) |
 | `APP_ROOT` (e.g. `/data/my-api`) | `repo.git`, `releases/`, `current`, `shared/`, `state/`, `home/` | `deploy-<p>`, `install.sh project` |
 | `LIVE_LINK` (e.g. `/srv/apps/my-api`) | static symlink → `APP_ROOT/current`; units use it | root, by hand (§3 step 4) |
@@ -71,7 +72,7 @@ It refuses (exit 1, nothing created) if a parent of these dirs is a symlink, isn
 - **For the tool and its confs: no.** For the reasons above, keep them in `/opt` and `/etc`.
 - **For a project's `APP_ROOT`: yes.** That's where the disk space goes (releases, `repo.git`, `shared/`, DB backups). Use `sudo ./install.sh project my-api --app-root /data/my-api`. It creates the layout; changing `APP_ROOT` in a conf by hand doesn't. Requirements:
   - `/data` (every parent of `APP_ROOT`) must be root-owned, not group/world-writable, and not a symlink, or `install.sh project` refuses.
-  - If `/data` is a separate mount, check it's mounted (`findmnt /data`) before running `install.sh project`. Otherwise the project is created on the root filesystem and hidden once `/data` mounts. Also make ticks wait for the mount: `systemctl edit vm-autodeploy@my-api.service` and add `[Unit]` `RequiresMountsFor=/data`.
+  - If `/data` is a separate mount, check it's mounted (`findmnt /data`) before running `install.sh project`. Otherwise the project is created on the root filesystem and hidden once `/data` mounts. `install.sh project` also writes `RequiresMountsFor=/data/my-api` into a drop-in for `vm-autodeploy@my-api.service`, so ticks wait for the mount instead of running on the bare mount point. It writes it for every project, because a no-op on the root filesystem is safer than guessing whether the mount is there. Manual runs (`deploy.sh` by hand, `vm-autodeploy run`) don't go through the unit and don't wait.
   - Use a new dir for a new project. Run on an existing dir, `install.sh project` takes it over: it sets mode 755, chowns it to `deploy-my-api` and may change or refuse its subdirs. Move an old manual checkout out of `/data/my-api` first. Rerunning `install.sh project` on its own app root is fine.
 
 ### Why one deploy user per project
@@ -101,6 +102,7 @@ Project names: `[a-z0-9-]`, at most 25 chars. App root: an absolute path of `[A-
 | `APP_ROOT/shared/db-backups/` | `deploy-my-api`, 700 (DB hook backups). Created only while the app root is still root-owned; a later run verifies it and, if it's missing, stops and prints the `install -d` command |
 | `/etc/vm-autodeploy/keys/my-api` (+ `.pub`) | `deploy-my-api`, 600: ed25519 deploy key, created once; the public key is printed |
 | `/etc/vm-autodeploy/my-api.conf` | `root:deploy-my-api`, 640: copy of `examples/single-build.conf` with `APP_ROOT` set, created once |
+| `/etc/systemd/system/vm-autodeploy@my-api.service.d/app-root.conf` | root, 644: `RequiresMountsFor=<app root>`, rewritten on every run (then `systemctl daemon-reload`) |
 
 It refuses (exit 1, before changing anything) when the app root's parent isn't trusted, the app root or one of its subdirs is a symlink, or an existing `deploy-my-api` / `svc-my-api` has uid 0, shares a uid with the other, or has a different home (another app root). Once the app root belongs to the deploy user, an existing subdir with the wrong owner or mode is not fixed: the run stops and prints the exact `chown`/`chmod` to apply.
 

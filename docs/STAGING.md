@@ -102,7 +102,7 @@ How runs are started:
 ## 2. Install
 
 - [ ] `sudo apt install nginx mysql-server`, then `sudo ./install.sh tool` and `sudo ./install.sh node v22.23.5`.
-- [ ] `sudo ./install.sh project demo-api --app-root /data/demo-api` → prints the public key and the next steps. Add the key to the repo as a **read-only** deploy key.
+- [ ] `sudo ./install.sh project demo-api --app-root /data/demo-api` → prints the public key and the next steps. Add the key to the repo as a **read-only** deploy key. `systemctl cat vm-autodeploy@demo-api.service` shows the drop-in with `RequiresMountsFor=/data/demo-api`.
 - [ ] Replace `/etc/vm-autodeploy/demo-api.conf` (keep `root:deploy-demo-api` 640) with:
   ```bash
   REPO=git@github.com:<org>/demo-api.git
@@ -273,7 +273,7 @@ The tool commit must include the `--no-tablespaces` backup fix; without it, also
 - [ ] Run the README's "Removing a project" for `demo-api`, step by step (it also removes `shared/` with the backups).
 - [ ] `sudo mysql -e "DROP DATABASE demo_api; DROP USER 'demo_api'@'127.0.0.1'"`.
 - [ ] Remove the nginx site and `/etc/demo-api/`, then reload nginx. Delete the deploy key and the throwaway repo on GitHub.
-- [ ] `getent passwd deploy-demo-api svc-demo-api` → empty. `/data/demo-api` and `/etc/sudoers.d/vm-autodeploy-demo-api` are gone.
+- [ ] `getent passwd deploy-demo-api svc-demo-api` → empty. `/data/demo-api`, `/etc/sudoers.d/vm-autodeploy-demo-api` and `/etc/systemd/system/vm-autodeploy@demo-api.service.d` are gone.
 
 ## 12. Record
 

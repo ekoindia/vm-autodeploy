@@ -2,7 +2,8 @@
 # vm-autodeploy installer. Run as root from a checkout. Spec: docs/PLAN.md §4, §5, §11; operator steps: docs/SETUP.md.
 #   install.sh tool                         install/upgrade /opt/vm-autodeploy, known_hosts, the systemd units
 #   install.sh node <vX.Y.Z>                install Node to /opt/node/<ver>, sha256-checked against the installed pins
-#   install.sh project <p> --app-root <dir> users deploy-<p>/svc-<p>, app dirs, deploy key, conf from the example
+#   install.sh project <p> --app-root <dir> users deploy-<p>/svc-<p>, app dirs, deploy key, conf from the example,
+#                                           RequiresMountsFor=<dir> drop-in for vm-autodeploy@<p>.service
 # Exit: 0 ok, 1 failure, 64 usage. Idempotent: rerunning repairs or verifies, never overwrites keys or confs.
 set -Eeuo pipefail
 umask 022
@@ -207,6 +208,18 @@ make_conf() {
 	echo "created $conf from examples/single-build.conf: edit it before the first deploy"
 }
 
+# Make vm-autodeploy@<p> wait for the mount holding <app> (a no-op on the root fs). Written every run, not only when
+# <app> looks like a separate mount: if the data disk isn't mounted yet, detection would see / and skip it.
+make_mount_dropin() {
+	local p=$1 app=$2 dir="$UNIT_DIR/vm-autodeploy@$1.service.d" tmp
+	make_root_dir "$dir"
+	tmp="$dir/.app-root.conf.tmp"
+	printf '[Unit]\nRequiresMountsFor=%s\n' "$app" >"$tmp"
+	chmod 644 -- "$tmp"
+	mv -f -- "$tmp" "$dir/app-root.conf"
+	systemctl daemon-reload
+}
+
 # Print what the operator still does by hand (each needs a human decision).
 print_next_steps() {
 	local p=$1 app=$2 user="deploy-$1"
@@ -251,6 +264,7 @@ project_cmd() {
 	make_root_dir "$ETC_DIR/keys"
 	make_key "$ETC_DIR/keys/$p" "$user" "$p"
 	make_conf "$ETC_DIR/$p.conf" "$user" "$app"
+	make_mount_dropin "$p" "$app"
 	print_next_steps "$p" "$app"
 }
 

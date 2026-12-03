@@ -248,7 +248,7 @@ Order matters: no step may race a running deploy.
    	userdel svc-my-api
    	rm -rf /data/my-api'
    ```
-5. Remove the LIVE_LINK (`/srv/apps/my-api`) and the app's unit files, then `sudo systemctl daemon-reload`. Remove the deploy key from the GitHub repo.
+5. Remove the LIVE_LINK (`/srv/apps/my-api`), the app's unit files and the tick drop-in (`/etc/systemd/system/vm-autodeploy@my-api.service.d`), then `sudo systemctl daemon-reload`. Remove the deploy key from the GitHub repo.
 
 ## Exit codes
 

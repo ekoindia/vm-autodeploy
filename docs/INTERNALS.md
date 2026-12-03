@@ -249,7 +249,7 @@ How to run the suite is in [SETUP.md](SETUP.md#running-the-tests).
 
 ## 13. install.sh
 
-Root-only installer, one file (~270 lines), run from a checkout (`SRC` = its own dir). Exit 0 ok, 1 failure, 64 usage. Every system path is `$PREFIX/…` (empty in production; the test seam). It never sources deploy.sh: `check_trusted_path` is a copy of deploy.sh's, so each script stays one file.
+Root-only installer, one file (~300 lines), run from a checkout (`SRC` = its own dir). Exit 0 ok, 1 failure, 64 usage. Every system path is `$PREFIX/…` (empty in production; the test seam). It never sources deploy.sh: `check_trusted_path` is a copy of deploy.sh's, so each script stays one file.
 
 | Command | Does |
 |---|---|
@@ -272,7 +272,8 @@ Root-only installer, one file (~270 lines), run from a checkout (`SRC` = its own
 6. `chown -h deploy-<p>:deploy-<p>` the app root (every run: its parent is trusted, so only root can swap it). An interrupted first run is repaired by a rerun.
 7. Deploy key (ed25519, `ssh-keygen -N ''`), only if absent: key `deploy-<p>` 600, `.pub` 644. The public key is printed every run.
 8. Conf from `examples/single-build.conf` with `APP_ROOT=` set, only if absent: written to `.<p>.conf.tmp`, 640, `chown -h root:deploy-<p>`, renamed.
-9. Prints the manual steps: edit the conf, the sudoers line for `visudo`, the LIVE_LINK, shared paths, first deploy, enabling the timer.
+9. `make_mount_dropin`: `make_root_dir /etc/systemd/system/vm-autodeploy@<p>.service.d`, write `[Unit]` `RequiresMountsFor=<app-root>` to `.app-root.conf.tmp` (644), rename to `app-root.conf`, `systemctl daemon-reload`. It's rewritten on every run. It isn't limited to app roots that look like a separate mount: with the disk not yet mounted, `findmnt --target` would report `/` and skip the very case it's for. On the root filesystem the dependency is a no-op (`-.mount`). The app-root regex keeps `%` and newlines out of the unit file.
+10. Prints the manual steps: edit the conf, the sudoers line for `visudo`, the LIVE_LINK, shared paths, first deploy, enabling the timer.
 
 **Units:** `vm-autodeploy@.service` (oneshot, `User=deploy-%i`, `ExecStart=… %i --tick`, `TimeoutStartSec=60min` = `MAX_BUDGET`, `KillMode=control-group`, no `NoNewPrivileges` because sudo needs setuid) and `vm-autodeploy@.timer` (minutely, not persistent). `t_units_static` keeps `TimeoutStartSec` equal to `MAX_BUDGET`; `t_examples_valid` runs every example conf through deploy.sh's validator; `t_pinned_data` checks `known_hosts` against GitHub's documented fingerprints and that every Node version the examples name is pinned for x64 and arm64.
 
