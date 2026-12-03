@@ -115,13 +115,16 @@ require_project() {
 	check_project "$1" || exit 1
 }
 
-# Copy stdin line by line to fd 4 (the terminal) and to stdout (the logger pipe). SIGPIPE is ignored and write errors
-# only set the status, so a dead logger or a closed terminal never stops the copy, and the deploy upstream never gets
-# SIGPIPE. (Not tee: it reopens its file arguments, which truncates a stderr redirected to a file.)
+# Copy stdin to fd 4 (the terminal) and to stdout (the logger pipe), in lines of at most 4096 bytes (a longer line is
+# split, so root's memory stays bounded) with control characters other than tab shown as ? (project output must not
+# drive the operator's terminal). SIGPIPE is ignored and write errors only set the status, so a dead logger or a closed
+# terminal never stops the copy and the deploy upstream never gets SIGPIPE. (Not tee: it reopens its file arguments,
+# which truncates a stderr redirected to a file.)
 fan_out() {
-	local line rc=0
+	local line rc=0 ctl=$'[\x01-\x08\x0a-\x1f\x7f]'
 	trap '' PIPE
-	while IFS= read -r line || [[ -n "$line" ]]; do
+	while IFS= read -r -n 4096 line || [[ -n "$line" ]]; do
+		line=${line//$ctl/?}
 		printf '%s\n' "$line" >&4 2>/dev/null || rc=1
 		printf '%s\n' "$line" 2>/dev/null || rc=1
 	done
@@ -227,8 +230,9 @@ list_cmd() {
 		timeout -k 5 30 sudo -n -H -u "deploy-$p" -- "$DEPLOY_SH" "$p" --summary 2>/dev/null | head -c 1025 >"$TMP"
 		statuses=("${PIPESTATUS[@]}")
 		set -e
-		if ((statuses[0] != 0)) || ! valid_summary "$TMP"; then
+		if ((statuses[0] != 0 || statuses[1] != 0)) || ! valid_summary "$TMP"; then
 			result="error (bad summary)"
+			((statuses[1] == 0)) || result="error (capture failed)"
 			((statuses[0] == 0)) || result="error (rc ${statuses[0]})"
 			# shellcheck disable=SC2059
 			printf "$fmt" "$p" "$(timer_state "$p")" - - - "$result" -

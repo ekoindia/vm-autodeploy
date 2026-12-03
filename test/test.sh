@@ -4062,6 +4062,18 @@ t_cli_deploy_one() {
 	assert_rc 1
 }
 
+t_cli_output_sanitized() {
+	write_conf 'build() { printf "A\033[31mB\rC\tD\n"; head -c 10000 /dev/zero | tr "\0" x; echo; }'
+	make_cli test
+	run_cli deploy test
+	assert_rc 0
+	assert_grep "$OUT" $'^A\\?\\[31mB\\?C\tD$'
+	assert_no_grep "$OUT" $'\033'
+	assert_eq "$(awk 'length > 4096' "$OUT" | wc -l)" 0 "lines over 4096 bytes"
+	assert_eq "$(grep -E '^x+$' "$OUT" | tr -d '\n' | wc -c)" 10000 "long line content"
+	assert_no_grep "$STUB_STATE/journal.log" $'\033'
+}
+
 t_cli_logger_fails() {
 	write_conf
 	make_cli test
