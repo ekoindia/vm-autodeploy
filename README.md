@@ -8,7 +8,7 @@ A per-project systemd timer polls the branch. When the branch tip changes, it bu
 
 **Status:** feature-complete and covered by the test suite, but **not yet for production**: first pass the staging-VM integration gate ([docs/STAGING.md](docs/STAGING.md)) with a throwaway project, real units and a real nginx upstream.
 
-This README is the operator guide. Installing and adding a project in full detail: [docs/SETUP.md](docs/SETUP.md). The examples use project `my-api`, app root `/srv/vm-autodeploy/my-api`, units `my-api@1.service` and `my-api@2.service`.
+This README is the operator guide. Installing and adding a project in full detail: [docs/SETUP.md](docs/SETUP.md). The examples use project `my-api`, app root `/data/my-api`, units `my-api@1.service` and `my-api@2.service`. Where the tool, confs and app roots live, and why (including whether `/data` works and why each project gets its own deploy user): [SETUP §2a](docs/SETUP.md#2a-where-things-live).
 
 **Running commands.** There are two ways:
 - **`sudo vm-autodeploy <command>`**, the operator command ([below](#the-vm-autodeploy-command)). It lists projects, runs any project or all of them, and shows logs. It runs as root but only dispatches: it runs `deploy.sh` as each project's deploy user and reads journald, and never reads a conf or a project's state itself.
@@ -69,7 +69,7 @@ my-worker                inactive no      yes  0123456789ab-20261201T101500-a1b2
 | Stop polling | `ENABLED=no` in the conf, or `systemctl disable --now vm-autodeploy@my-api.timer` |
 | Upgrade the tool | `git pull` in the checkout, then `sudo ./install.sh tool` |
 | Install another Node | `sudo ./install.sh node v24.23.0` |
-| Add a project | `sudo ./install.sh project my-api --app-root /srv/vm-autodeploy/my-api` ([below](#adding-a-project)) |
+| Add a project | `sudo ./install.sh project my-api --app-root /data/my-api` ([below](#adding-a-project)) |
 
 Release ids look like `89abcdef0123-20261202T091000-c3d4`: the commit's first 12 hex chars, the UTC build time, a random suffix. They are the directory names under `releases/`.
 
@@ -154,7 +154,7 @@ deploy.sh my-api --rollback                                   # to `previous`
 deploy.sh my-api --rollback 0123456789ab-20261201T101500-a1b2 # to any kept release
 ```
 
-Kept releases are the `KEEP_RELEASES` newest plus `deployed`, `last_good`, `previous` and anything a unit may still run; list them with `ls /srv/vm-autodeploy/my-api/releases/`.
+Kept releases are the `KEEP_RELEASES` newest plus `deployed`, `last_good`, `previous` and anything a unit may still run; list them with `ls /data/my-api/releases/`.
 
 A rollback holds the project **first** (so the next tick doesn't redeploy the bad commit), makes the release live on every unit with health checks, records it as deployed, and rejects the commit rolled back from. It stays held: once a fix is pushed, `deploy.sh my-api --resume`, and the next tick deploys the new commit. The database is not rolled back; if the DB hook imported newer dumps, a warning says so.
 
@@ -190,8 +190,8 @@ Reasons of automatic holds are sanitized before they are stored, so in `--status
 `state/unit.<u>` lists every release a unit might be running; it collapses to one id after a successful restart and health check. More than 8 candidates holds the project. To resolve it:
 
 1. In `--status`, find the unit marked `unresolved`.
-2. If the unit is retired: `sudo systemctl disable --now <u>`, remove it from `SERVICES`, then `sudo -u deploy-my-api rm /srv/vm-autodeploy/my-api/state/unit.<u>`.
-3. Otherwise find the release it really runs: `sudo readlink /proc/$(systemctl show -p MainPID --value <u>)/cwd` prints `…/releases/<id>[/subdir]`. Write that id as the deploy user: `echo <id> | sudo -u deploy-my-api tee /srv/vm-autodeploy/my-api/state/unit.<u>`.
+2. If the unit is retired: `sudo systemctl disable --now <u>`, remove it from `SERVICES`, then `sudo -u deploy-my-api rm /data/my-api/state/unit.<u>`.
+3. Otherwise find the release it really runs: `sudo readlink /proc/$(systemctl show -p MainPID --value <u>)/cwd` prints `…/releases/<id>[/subdir]`. Write that id as the deploy user: `echo <id> | sudo -u deploy-my-api tee /data/my-api/state/unit.<u>`.
 4. `deploy.sh my-api --rollback <id>` to put every unit on one release, then `deploy.sh my-api --resume`.
 
 ## Database (staging hook)
@@ -200,7 +200,7 @@ For projects whose conf sources `hooks/mysql-dump-import.sh` (setup: [SETUP §3]
 
 - **Set the baseline** when the DB already matches a commit: `deploy.sh my-api --db-baseline <sha>` (the commit must have been fetched, so deploy once first).
 - **Import now:** `deploy.sh my-api --import-db` imports the dumps of the release `current` points at. It **always leaves the project held**, even on success: check the app, then `--resume`.
-- **Restore a backup:** `gunzip -c /srv/vm-autodeploy/my-api/shared/db-backups/<file>.sql.gz | mysql --defaults-extra-file=<DB_CNF>`.
+- **Restore a backup:** `gunzip -c /data/my-api/shared/db-backups/<file>.sql.gz | mysql --defaults-extra-file=<DB_CNF>`.
 
 **After an import failure or a crash during one** (held, link on the new release, units not restarted, DB state unknown), fix the cause or restore the DB from a backup, then either:
 1. `deploy.sh my-api --import-db` (imports the release `current` points at), then `deploy.sh my-api --rollback <that id>` to restart the units onto it, then `deploy.sh my-api --resume`; or
@@ -219,7 +219,7 @@ Nothing to do by hand. The next run (timer or manual) reads `state/journal` and 
 ```bash
 sudo ./install.sh tool                     # once per VM (and to upgrade)
 sudo ./install.sh node v22.23.5            # each Node version a project uses
-sudo ./install.sh project my-api --app-root /srv/vm-autodeploy/my-api
+sudo ./install.sh project my-api --app-root /data/my-api
 ```
 
 `install.sh project` creates the users, dirs, deploy key and a starter conf, and prints the remaining manual steps: add the printed public key to the repo as a read-only deploy key, edit the conf, install the sudoers line with `visudo`, create the LIVE_LINK and shared paths, write the app units, then:
@@ -240,13 +240,13 @@ Order matters: no step may race a running deploy.
 3. `sudo mv /etc/vm-autodeploy/my-api.conf /root/my-api.conf.removed`. Every `deploy.sh` mode needs the conf, so from here no new run can start.
 4. As root, do the rest while holding the project lock and stopping at the first error. A run that read the conf just before step 3 finishes first, or gives up as busy:
    ```bash
-   sudo flock /srv/vm-autodeploy/my-api/state/.lock bash -ec '
+   sudo flock /data/my-api/state/.lock bash -ec '
    	systemctl disable --now my-api@1.service my-api@2.service
-   	cp -a /srv/vm-autodeploy/my-api/shared /root/my-api-shared.backup
+   	cp -a /data/my-api/shared /root/my-api-shared.backup
    	rm -f /etc/sudoers.d/vm-autodeploy-my-api /etc/vm-autodeploy/keys/my-api /etc/vm-autodeploy/keys/my-api.pub
    	userdel deploy-my-api
    	userdel svc-my-api
-   	rm -rf /srv/vm-autodeploy/my-api'
+   	rm -rf /data/my-api'
    ```
 5. Remove the LIVE_LINK (`/srv/apps/my-api`) and the app's unit files, then `sudo systemctl daemon-reload`. Remove the deploy key from the GitHub repo.
 

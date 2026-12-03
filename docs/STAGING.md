@@ -86,7 +86,7 @@ health_is() { [[ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "http://127.0.0.
 gone() { ! pgrep -u deploy-demo-api >/dev/null; }
 wait_for() { local end=$((SECONDS + $1)); shift; until "$@"; do ((SECONDS < end)) || { echo TIMEOUT; return 1; }; sleep 0.5; done; }
 ids() { curl -s 127.0.0.1:3001/; curl -s 127.0.0.1:3002/; }
-poll_now() { sudo -u deploy-demo-api rm -f /srv/vm-autodeploy/demo-api/state/last_poll; }
+poll_now() { sudo -u deploy-demo-api rm -f /data/demo-api/state/last_poll; }
 ```
 
 How runs are started:
@@ -102,12 +102,12 @@ How runs are started:
 ## 2. Install
 
 - [ ] `sudo apt install nginx mysql-server`, then `sudo ./install.sh tool` and `sudo ./install.sh node v22.23.5`.
-- [ ] `sudo ./install.sh project demo-api --app-root /srv/vm-autodeploy/demo-api` → prints the public key and the next steps. Add the key to the repo as a **read-only** deploy key.
+- [ ] `sudo ./install.sh project demo-api --app-root /data/demo-api` → prints the public key and the next steps. Add the key to the repo as a **read-only** deploy key.
 - [ ] Replace `/etc/vm-autodeploy/demo-api.conf` (keep `root:deploy-demo-api` 640) with:
   ```bash
   REPO=git@github.com:<org>/demo-api.git
   BRANCH=dev
-  APP_ROOT=/srv/vm-autodeploy/demo-api
+  APP_ROOT=/data/demo-api
   NODE_BIN=/opt/node/v22.23.5/bin
   SHARED_PATHS="logs"
   SERVICES="demo-api@1.service|http://127.0.0.1:3001/healthz|2xx demo-api@2.service|http://127.0.0.1:3002/healthz|2xx"
@@ -116,7 +116,7 @@ How runs are started:
   ```
   deploy-demo-api ALL=(root) NOPASSWD: /usr/bin/systemctl restart demo-api@1.service, /usr/bin/systemctl restart demo-api@2.service
   ```
-- [ ] Link and shared path: `sudo mkdir -p /srv/apps && sudo ln -s /srv/vm-autodeploy/demo-api/current /srv/apps/demo-api`, and `sudo install -d -o svc-demo-api -g svc-demo-api -m 750 /srv/vm-autodeploy/demo-api/shared/logs`.
+- [ ] Link and shared path: `sudo mkdir -p /srv/apps && sudo ln -s /data/demo-api/current /srv/apps/demo-api`, and `sudo install -d -o svc-demo-api -g svc-demo-api -m 750 /data/demo-api/shared/logs`.
 - [ ] App units: copy `systemd/examples/my-api@.service` to `/etc/systemd/system/demo-api@.service`, replacing `my-api` with `demo-api` (`ExecStart=/opt/node/v22.23.5/bin/node server.js`). Write `/etc/demo-api/1.env` (`PORT=3001`) and `/etc/demo-api/2.env` (`PORT=3002`). Then `sudo systemctl daemon-reload && sudo systemctl enable demo-api@1.service demo-api@2.service`; don't start them, the first deploy does.
 - [ ] nginx: `/etc/nginx/sites-available/demo-api`, linked into `sites-enabled/`:
   ```nginx
@@ -140,12 +140,12 @@ How runs are started:
 ## 4. First deploy: fails, then succeeds
 
 - [ ] Push `fail-health`. `deploy.sh demo-api --deploy` → `decide: deploy <sha12> (first deploy)`, then `[CRIT] <host> demo-api: held: first deploy of <id> failed: health check of demo-api@1.service failed`, exit 1.
-- [ ] `deploy.sh demo-api --resume` → `resume refused: current is /srv/vm-autodeploy/demo-api/releases/<id> but deployed is absent; …`.
+- [ ] `deploy.sh demo-api --resume` → `resume refused: current is /data/demo-api/releases/<id> but deployed is absent; …`.
 - [ ] Clean up as the README says:
   ```bash
   sudo systemctl stop demo-api@1.service demo-api@2.service
-  sudo -u deploy-demo-api rm /srv/vm-autodeploy/demo-api/current
-  sudo -u deploy-demo-api sh -c 'rm -f /srv/vm-autodeploy/demo-api/state/unit.*'
+  sudo -u deploy-demo-api rm /data/demo-api/current
+  sudo -u deploy-demo-api sh -c 'rm -f /data/demo-api/state/unit.*'
   ```
   Then `deploy.sh demo-api --resume` → `resumed: deploys continue on the next run`.
 - [ ] Push the removal of `fail-health`. `--deploy` → `[INFO] <host> demo-api: deployed <id> (<sha12>)`. `st` is healthy (README, "Reading `--status`"). `ids` prints that id twice (ports 3001 and 3002), and `curl -s 127.0.0.1:3080/` prints it too.
@@ -185,7 +185,7 @@ systemd kills the whole cgroup (`KillMode=control-group`), npm and sleep include
 - [ ] Push `slow-build` containing `120`. Run `poll_now; sudo systemctl start --no-block vm-autodeploy@demo-api.service`.
 - [ ] `wait_for 120 phase_is building && wait_for 60 pgrep -u deploy-demo-api -x sleep` (the build really is running), then `sudo systemctl kill -s KILL vm-autodeploy@demo-api.service`.
 - [ ] `wait_for 15 gone` (no process of the deploy user left); `st` shows `phase=building`.
-- [ ] Push the removal. `--deploy` → `recovering interrupted build <id>`, then it deploys the new tip. `ls -a /srv/vm-autodeploy/demo-api/releases/` shows no `.staging-*`.
+- [ ] Push the removal. `--deploy` → `recovering interrupted build <id>`, then it deploys the new tip. `ls -a /data/demo-api/releases/` shows no `.staging-*`.
 
 **During `restarting` (no hook yet, so a rollback is expected):**
 - [ ] Push `slow-start` containing `40` (under the default `HEALTH_TIMEOUT` of 60). `poll_now; sudo systemctl start --no-block vm-autodeploy@demo-api.service`.
@@ -207,7 +207,7 @@ The tool commit must include the `--no-tablespaces` backup fix; without it, also
   CREATE USER 'demo_api'@'127.0.0.1' IDENTIFIED BY '<password>';
   GRANT ALL ON demo_api.* TO 'demo_api'@'127.0.0.1';
   ```
-- [ ] Create `/etc/vm-autodeploy/demo-api.my.cnf` (`root:deploy-demo-api` 640, contents as in [SETUP](SETUP.md) §3, `host=127.0.0.1`, no `database=`). `sudo ls -ld /srv/vm-autodeploy/demo-api/shared/db-backups` → `drwx------ … deploy-demo-api deploy-demo-api` (`install.sh project` created it). Then:
+- [ ] Create `/etc/vm-autodeploy/demo-api.my.cnf` (`root:deploy-demo-api` 640, contents as in [SETUP](SETUP.md) §3, `host=127.0.0.1`, no `database=`). `sudo ls -ld /data/demo-api/shared/db-backups` → `drwx------ … deploy-demo-api deploy-demo-api` (`install.sh project` created it). Then:
   ```bash
   q() { sudo -u deploy-demo-api mysql --defaults-extra-file=/etc/vm-autodeploy/demo-api.my.cnf demo_api -e "$1"; }
   ```
@@ -225,13 +225,13 @@ The tool commit must include the `--no-tablespaces` backup fix; without it, also
   - `q 'SHOW EVENTS'` lists `ev_tick` as `ENABLED`, and `q 'SELECT name FROM items'` → `v1`.
   - `st` shows `db_imported:` that sha.
   - Then `--resume`.
-- [ ] Change `'v1'` to `'v2'` in the dump and push. `--deploy` → `backed up demo_api to db-backups/<file>` and `imported 1 dump file(s) at <sha12>`, then deployed; `items` → `v2`. `sudo ls -la /srv/vm-autodeploy/demo-api/shared/db-backups/` → dir `drwx------`, file `-rw-------`.
+- [ ] Change `'v1'` to `'v2'` in the dump and push. `--deploy` → `backed up demo_api to db-backups/<file>` and `imported 1 dump file(s) at <sha12>`, then deployed; `items` → `v2`. `sudo ls -la /data/demo-api/shared/db-backups/` → dir `drwx------`, file `-rw-------`.
 
 **Restore with the event:**
 - [ ] Damage the DB: `q "DROP EVENT ev_tick; UPDATE items SET name = 'broken'"`.
 - [ ] Restore the backup as the deploy user:
   ```bash
-  sudo -u deploy-demo-api sh -c 'gunzip -c "$1" | mysql --defaults-extra-file=/etc/vm-autodeploy/demo-api.my.cnf' _ /srv/vm-autodeploy/demo-api/shared/db-backups/<file>
+  sudo -u deploy-demo-api sh -c 'gunzip -c "$1" | mysql --defaults-extra-file=/etc/vm-autodeploy/demo-api.my.cnf' _ /data/demo-api/shared/db-backups/<file>
   ```
 - [ ] `items` → `v1`, `SHOW EVENTS` lists `ev_tick` as `ENABLED` again, and `q 'SELECT COUNT(*) FROM ticks'` grows within 2 minutes (the event runs).
 - [ ] `deploy.sh demo-api --db-baseline <v1 sha>` → `st` shows `db_imported:` the v1 sha. Then `--import-db` (→ `v2`) and `--resume`.
@@ -245,7 +245,7 @@ The tool commit must include the `--no-tablespaces` backup fix; without it, also
 **Hook failure:**
 - [ ] Break the dump (e.g. `INSERT INTO items VALUES (1, 'v4'` with no closing parenthesis), remove `slow-hook`, and push.
 - [ ] `--deploy` → the masked mysql error, then `[CRIT] … held: post_switch failed for <id>_ link left on it`.
-- [ ] `--resume` → `resume refused: current is /srv/vm-autodeploy/demo-api/releases/<new id> but deployed is <old id>; …`.
+- [ ] `--resume` → `resume refused: current is /data/demo-api/releases/<new id> but deployed is <old id>; …`.
 - [ ] Recover by the README's path 2:
   - restore the newest backup (taken just before the failed import);
   - `--db-baseline <v3 sha>`;
@@ -273,7 +273,7 @@ The tool commit must include the `--no-tablespaces` backup fix; without it, also
 - [ ] Run the README's "Removing a project" for `demo-api`, step by step (it also removes `shared/` with the backups).
 - [ ] `sudo mysql -e "DROP DATABASE demo_api; DROP USER 'demo_api'@'127.0.0.1'"`.
 - [ ] Remove the nginx site and `/etc/demo-api/`, then reload nginx. Delete the deploy key and the throwaway repo on GitHub.
-- [ ] `getent passwd deploy-demo-api svc-demo-api` → empty. `/srv/vm-autodeploy/demo-api` and `/etc/sudoers.d/vm-autodeploy-demo-api` are gone.
+- [ ] `getent passwd deploy-demo-api svc-demo-api` → empty. `/data/demo-api` and `/etc/sudoers.d/vm-autodeploy-demo-api` are gone.
 
 ## 12. Record
 

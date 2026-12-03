@@ -112,7 +112,7 @@ The timer fires every minute. `deploy.sh --tick` returns at once unless `POLL_IN
 |---|---|---|---|
 | `REPO` | ✓ | | `git@github.com:<org>/<repo>.git`. It goes into git's argv, so only these forms are accepted: `user@host:path`, `ssh://[user@]host[:port]/path`, or an absolute local path (`/…` or `file:///…`). That refuses passwords in the URL, query strings, `https://` and remote helpers (`ext::`). The check can't spot a token hidden in a host or path, so the operator must keep REPO free of secrets anywhere |
 | `BRANCH` | ✓ | | e.g. `dev` (staging) / `main` (production) |
-| `APP_ROOT` | ✓ | | e.g. `/srv/vm-autodeploy/myapi` |
+| `APP_ROOT` | ✓ | | e.g. `/data/myapi` |
 | `SERVICES` | ✓ | | space-separated `unit\|health_url\|expect` (unit name: starts alphanumeric, `[A-Za-z0-9@._-]`, max 80 chars); expect = `2xx` (default; `unit\|url` and `unit\|url\|` both mean 2xx) or `any`. Restarted in order. Health URLs are http(s), and `user:pass@` is refused. They show up in curl argv and logs, so they must carry no credentials or tokens anywhere, query string included |
 | `NODE_BIN` | ✓ | | e.g. `/opt/node/v22.23.5/bin` |
 | `ENABLED` | | `yes` | `no` = `--tick` does nothing; manual commands still work |
@@ -379,7 +379,7 @@ Behavior (`mysql_dump_import [--force]`; any failure returns non-zero, which hol
 # examples/api-two-instances.conf: plain Node API, two instances behind a load balancer, staging DB hook
 REPO=git@github.com:<org>/my-api.git
 BRANCH=dev
-APP_ROOT=/srv/vm-autodeploy/my-api
+APP_ROOT=/data/my-api
 NODE_BIN=/opt/node/v22.23.5/bin
 SHARED_PATHS="logs"                                  # app writes these at runtime; shared dirs owned by svc-my-api
 SERVICES="my-api@1.service|http://127.0.0.1:3001/healthz|2xx my-api@2.service|http://127.0.0.1:3002/healthz|2xx"
@@ -393,7 +393,7 @@ post_switch(){ mysql_dump_import; }
 # examples/single-build.conf: one instance, transpiled into dist/, config file kept outside git
 REPO=git@github.com:<org>/my-service.git
 BRANCH=main
-APP_ROOT=/srv/vm-autodeploy/my-service
+APP_ROOT=/data/my-service
 NODE_BIN=/opt/node/v24.23.0/bin
 SHARED_PATHS="dist/logs dist/config/local.js"        # linked after the build replaced dist/
 SERVICES="my-service.service|http://127.0.0.1:3100/healthz|2xx"
@@ -401,7 +401,7 @@ SERVICES="my-service.service|http://127.0.0.1:3100/healthz|2xx"
 # examples/monorepo-package.conf: one package of an npm-workspaces monorepo
 REPO=git@github.com:<org>/my-platform.git
 BRANCH=main
-APP_ROOT=/srv/vm-autodeploy/my-backend
+APP_ROOT=/data/my-backend
 NODE_BIN=/opt/node/v26.14.0/bin
 APP_SUBDIR=packages/backend
 WATCH_PATHS="packages/backend packages/shared package.json package-lock.json"

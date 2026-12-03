@@ -41,12 +41,51 @@ It refuses (exit 1, nothing created) if a parent of these dirs is a symlink, isn
 
 `install.sh node <ver>` needs `tool` first: it reads the installed pins, downloads the official tarball from nodejs.org over HTTPS, checks its sha256 and unpacks it to `/opt/node/<ver>`. An unpinned version is refused without downloading; add its line from `https://nodejs.org/dist/<ver>/SHASUMS256.txt` to `node-versions.sha256` and rerun `tool`. The SHASUMS file's GPG signature isn't checked (gpg isn't a stock dependency).
 
+## 2a. Where things live
+
+### Install locations
+
+| Path | What | Owner, created by |
+|---|---|---|
+| `/opt/vm-autodeploy/` | `deploy.sh`, the `vm-autodeploy` CLI, `hooks/`, `node-versions.sha256` | root, `install.sh tool` |
+| `/usr/local/bin/vm-autodeploy` | symlink to the CLI | root, `install.sh tool` |
+| `/opt/node/<ver>/` | pinned Node runtimes | root, `install.sh node` |
+| `/etc/vm-autodeploy/known_hosts` | pinned GitHub SSH host keys | root, `install.sh tool` |
+| `/etc/vm-autodeploy/<p>.conf` | project conf | `root:deploy-<p>` 640, `install.sh project` (then edited by hand) |
+| `/etc/vm-autodeploy/keys/<p>` | read-only GitHub deploy key | `deploy-<p>` 600, `install.sh project` |
+| `/etc/systemd/system/vm-autodeploy@.{service,timer}` | the poll units | root, `install.sh tool` |
+| `/etc/sudoers.d/vm-autodeploy-<p>` | `systemctl restart` whitelist | root, by hand with `visudo -f` (§3 step 3) |
+| `APP_ROOT` (e.g. `/data/my-api`) | `repo.git`, `releases/`, `current`, `shared/`, `state/`, `home/` | `deploy-<p>`, `install.sh project` |
+| `LIVE_LINK` (e.g. `/srv/apps/my-api`) | static symlink → `APP_ROOT/current`; units use it | root, by hand (§3 step 4) |
+
+### Why `/opt` and `/etc`
+
+- **Convention.** `/opt` is for add-on software, `/etc` for host config. Operators look there first, and config backups of `/etc` usually pick up the confs.
+- **Trust checks.** `install.sh tool` refuses when a parent of these dirs is a symlink, not root-owned, or group/world-writable, and `deploy.sh` checks the conf path the same way on every run. `/opt` and `/etc` on a stock Ubuntu pass.
+- **Usually on the root filesystem.** They're there at boot, before any separately mounted data disk.
+- **Fixed paths.** The service's `ExecStart`, the CLI (`DEPLOY_SH`), `install.sh` (`OPT_DIR`, `ETC_DIR`), the docs and the example confs (`NODE_BIN`, hook `source` lines) all name `/opt/...` and `/etc/...`. Moving the tool would be a spec change (PLAN §4, §5).
+- **Small.** The tool is a few scripts; it doesn't need the data disk's space.
+
+### Is `/data` ok?
+
+- **For the tool and its confs: no.** For the reasons above, keep them in `/opt` and `/etc`.
+- **For a project's `APP_ROOT`: yes.** That's where the disk space goes (releases, `repo.git`, `shared/`, DB backups). Use `sudo ./install.sh project my-api --app-root /data/my-api`. It creates the layout; changing `APP_ROOT` in a conf by hand doesn't. Requirements:
+  - `/data` (every parent of `APP_ROOT`) must be root-owned, not group/world-writable, and not a symlink, or `install.sh project` refuses.
+  - If `/data` is a separate mount, check it's mounted (`findmnt /data`) before running `install.sh project`. Otherwise the project is created on the root filesystem and hidden once `/data` mounts. Also make ticks wait for the mount: `systemctl edit vm-autodeploy@my-api.service` and add `[Unit]` `RequiresMountsFor=/data`.
+  - Use a new dir for a new project. Run on an existing dir, `install.sh project` takes it over: it sets mode 755, chowns it to `deploy-my-api` and may change or refuse its subdirs. Move an old manual checkout out of `/data/my-api` first. Rerunning `install.sh project` on its own app root is fine.
+
+### Why one deploy user per project
+
+Not one shared deploy user for all apps. A deploy runs the project's build, which runs third-party code (`npm ci` install scripts, build tools). With a shared user, one app's build could rewrite another app's releases and state, read every project's deploy key and conf, and restart every project's units through the combined sudoers rules. One user per project limits that damage to the project itself.
+
+Per-project users cost nothing to run. `install.sh project` creates them as system users with `nologin` and no password (existing users are checked, not modified), and nobody logs in as them. Humans use `sudo -u deploy-<p>` or the `vm-autodeploy` CLI. `install.sh project` refuses a `deploy-<p>` and `svc-<p>` that share a uid, and the CLI refuses to run a project whose deploy user shares a uid with another configured project's deploy user.
+
 ## 3. Add a project (root, once per project)
 
-The example uses project `my-api`, app root `/srv/vm-autodeploy/my-api`, and two instances `my-api@1.service` / `my-api@2.service` on ports 3001 and 3002.
+The example uses project `my-api`, app root `/data/my-api`, and two instances `my-api@1.service` / `my-api@2.service` on ports 3001 and 3002.
 
 ```bash
-sudo ./install.sh project my-api --app-root /srv/vm-autodeploy/my-api
+sudo ./install.sh project my-api --app-root /data/my-api
 ```
 
 Project names: `[a-z0-9-]`, at most 25 chars. App root: an absolute path of `[A-Za-z0-9._-]` components. It creates (rerunning is safe):
@@ -54,7 +93,7 @@ Project names: `[a-z0-9-]`, at most 25 chars. App root: an absolute path of `[A-
 | What | Owner, mode |
 |---|---|
 | users `deploy-my-api` (runs `deploy.sh`, home `APP_ROOT/home`) and `svc-my-api` (runs the app); system users, `nologin` | existing users are checked, never modified |
-| `/srv/vm-autodeploy/my-api` (`APP_ROOT`) | `deploy-my-api`, 755 (deploy.sh swaps `current` here) |
+| `/data/my-api` (`APP_ROOT`) | `deploy-my-api`, 755 (deploy.sh swaps `current` here) |
 | `APP_ROOT/releases/` | `deploy-my-api`, 755 (`repo.git` is created by the first deploy) |
 | `APP_ROOT/state/` | `deploy-my-api`, 750 (deploy.sh enforces 750) |
 | `APP_ROOT/home/` | `deploy-my-api`, 700 (npm cache, `~/.ssh`) |
@@ -77,7 +116,7 @@ Then, by hand (each needs a decision `install.sh` can't make; it prints these st
    deploy-my-api ALL=(root) NOPASSWD: /usr/bin/systemctl restart my-api@1.service, /usr/bin/systemctl restart my-api@2.service
    ```
    deploy.sh runs exactly `sudo -n systemctl restart <unit>`, with no `--`, so it matches this line.
-4. **LIVE_LINK.** `ln -s /srv/vm-autodeploy/my-api/current /srv/apps/my-api` (root-owned). Units use this path, so they never change.
+4. **LIVE_LINK.** `ln -s /data/my-api/current /srv/apps/my-api` (root-owned). Units use this path, so they never change.
 5. **Shared paths.** Every path in `SHARED_PATHS(_PRE)` must exist under `APP_ROOT/shared/` before the first deploy, because deploy.sh doesn't create them. Runtime-writable paths (logs, sqlite): `svc-my-api`; config files: `root:svc-my-api` 640.
 6. **App units.** Start from `systemd/examples/`:
    - they run as `svc-my-api` with `Restart=on-failure` and `WorkingDirectory=/srv/apps/my-api[/subdir]`;
