@@ -101,7 +101,7 @@ Project names: `[a-z0-9-]`, at most 25 chars. App root: an absolute path of `[A-
 | `APP_ROOT/shared/` | root, 755 |
 | `APP_ROOT/shared/db-backups/` | `deploy-my-api`, 700 (DB hook backups). Created only while the app root is still root-owned; a later run verifies it and, if it's missing, stops and prints the `install -d` command |
 | `/etc/vm-autodeploy/keys/my-api` (+ `.pub`) | `deploy-my-api`, 600: ed25519 deploy key, created once; the public key is printed |
-| `/etc/vm-autodeploy/my-api.conf` | `root:deploy-my-api`, 640: copy of `examples/single-build.conf` with `APP_ROOT` set, created once |
+| `/etc/vm-autodeploy/my-api.conf` | `root:deploy-my-api`, 640: copy of `examples/single-build.conf` with `APP_ROOT` set, created once. Until you edit it, `vm-autodeploy status` says `conf error: REPO must be …` (the `<org>` placeholder) |
 | `/etc/systemd/system/vm-autodeploy@my-api.service.d/app-root.conf` | root, 644: `RequiresMountsFor=<app root>`, rewritten on every run (then `systemctl daemon-reload`) |
 
 It refuses (exit 1, before changing anything) when the app root's parent isn't trusted, the app root or one of its subdirs is a symlink, or an existing `deploy-my-api` / `svc-my-api` has uid 0, shares a uid with the other, or has a different home (another app root). Once the app root belongs to the deploy user, an existing subdir with the wrong owner or mode is not fixed: the run stops and prints the exact `chown`/`chmod` to apply.

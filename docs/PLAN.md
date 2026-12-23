@@ -376,9 +376,11 @@ Behavior (`mysql_dump_import [--force]`; any failure returns non-zero, which hol
 
 ## 10. Example confs (ship in `examples/`, no secrets)
 
+Placeholder values are quoted (`REPO="git@github.com:<org>/…"`): unquoted, `<org>` is a shell redirect when the conf is sourced. An unedited example (install.sh's stub conf) must fail validation with `conf error: REPO must be …`.
+
 ```bash
 # examples/api-two-instances.conf: plain Node API, two instances behind a load balancer, staging DB hook
-REPO=git@github.com:<org>/my-api.git
+REPO="git@github.com:<org>/my-api.git"
 BRANCH=dev
 APP_ROOT=/data/my-api
 NODE_BIN=/opt/node/v22.23.5/bin
@@ -392,7 +394,7 @@ DB_CNF=/etc/vm-autodeploy/my-api.my.cnf
 post_switch(){ mysql_dump_import; }
 
 # examples/single-build.conf: one instance, transpiled into dist/, config file kept outside git
-REPO=git@github.com:<org>/my-service.git
+REPO="git@github.com:<org>/my-service.git"
 BRANCH=main
 APP_ROOT=/data/my-service
 NODE_BIN=/opt/node/v24.23.0/bin
@@ -400,7 +402,7 @@ SHARED_PATHS="dist/logs dist/config/local.js"        # linked after the build re
 SERVICES="my-service.service|http://127.0.0.1:3100/healthz|2xx"
 
 # examples/monorepo-package.conf: one package of an npm-workspaces monorepo
-REPO=git@github.com:<org>/my-platform.git
+REPO="git@github.com:<org>/my-platform.git"
 BRANCH=main
 APP_ROOT=/data/my-backend
 NODE_BIN=/opt/node/v26.14.0/bin
@@ -470,6 +472,7 @@ Cases:
 17. `--redeploy`: unchanged, rejected tip and outside-`WATCH_PATHS` tips restart without a build; a new commit deploys; restart or health failure → CRIT, no HOLD, later units untouched, a later commit still deploys; killed mid-restart → nothing to reconcile; mixed live state or nothing deployed → refused; held → nothing; busy → 75
 18. `last_result` for every outcome (incl. an interrupted build recovered later); a failed write is non-fatal; `--status` shows it with its age; `--summary` matches its grammar for initialized, uninitialized, held, invalid and unreadable state
 19. operator CLI: help and usage; root required; bad names; deploy-user identity checks; one project (sudo argv, terminal + journald copy, exit codes 0/1/75); failing logger or terminal doesn't change the exit code; `--all` aggregates busy and failed; no projects; `list` rows, timer state, `SUMMARY_RE` identical in both scripts, hostile `--summary` output → `error`; `logs` fixed matches and option allowlist; install link created, kept, refused
+20. example confs: each passes validation once its placeholders are filled; unedited, each is refused on `REPO` with no shell error from sourcing
 
 Coverage limits of the unprivileged suite:
 - It can't create a root-owned conf, so "root-owned conf accepted" is exercised only through root-owned ancestors (`/`, `/home`) and the staging-VM run.

@@ -3503,6 +3503,23 @@ t_examples_valid() {
 	assert_grep "$ROOT_DIR/examples/api-two-instances.conf" '^source /opt/vm-autodeploy/hooks/mysql-dump-import\.sh$'
 }
 
+# An unedited example (install.sh's stub conf) must fail on REPO's placeholder, not run `<org>` as a redirect.
+t_examples_placeholder_refused() {
+	make_deploy
+	local f
+	: >"$ETC/test-db.cnf"
+	for f in "$ROOT_DIR"/examples/*.conf; do
+		sed -e "s|^APP_ROOT=.*|APP_ROOT=$APP_ROOT|" -e "s|^NODE_BIN=.*|NODE_BIN=$CASE_DIR/node/bin|" \
+			-e "s|^source /opt/vm-autodeploy/hooks/|source $ROOT_DIR/hooks/|" -e "s|^DB_CNF=.*|DB_CNF=$ETC/test-db.cnf|" \
+			"$f" >"$ETC/test.conf"
+		chmod 640 "$ETC/test.conf"
+		run_deploy test --status
+		assert_rc 1
+		assert_grep "$OUT" 'conf error: REPO must be'
+		assert_no_grep "$OUT" 'org: |No such file|Permission denied'
+	done
+}
+
 t_units_static() {
 	local svc="$ROOT_DIR/systemd/vm-autodeploy@.service" timer="$ROOT_DIR/systemd/vm-autodeploy@.timer" line u
 	local budget minutes

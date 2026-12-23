@@ -105,7 +105,7 @@ How runs are started:
 - [ ] `sudo ./install.sh project demo-api --app-root /data/demo-api` → prints the public key and the next steps. Add the key to the repo as a **read-only** deploy key. `systemctl cat vm-autodeploy@demo-api.service` shows the drop-in with `RequiresMountsFor=/data/demo-api`.
 - [ ] Replace `/etc/vm-autodeploy/demo-api.conf` (keep `root:deploy-demo-api` 640) with:
   ```bash
-  REPO=git@github.com:<org>/demo-api.git
+  REPO="git@github.com:<org>/demo-api.git"
   BRANCH=dev
   APP_ROOT=/data/demo-api
   NODE_BIN=/opt/node/v22.23.5/bin
